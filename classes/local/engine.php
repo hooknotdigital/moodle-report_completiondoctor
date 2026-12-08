@@ -126,6 +126,12 @@ class engine {
     /** @var bool[] Whether the learner meets each restriction or condition, by a key of the item and the condition. */
     protected $met = [];
 
+    /** @var bool Whether diagnose() has run on this instance. */
+    protected $diagnosed = false;
+
+    /** @var array|null Main blocker for the course scan (key, label, order, text), or null when complete. */
+    protected $mainblocker = null;
+
     /**
      * Set up a diagnosis of one learner in one course.
      *
@@ -157,6 +163,7 @@ class engine {
         $criteria = $this->check_criteria();
         $cron = $this->check_cron();
         $verdict = $this->build_verdict();
+        $this->diagnosed = true;
         foreach ($activities['rows'] as &$row) {
             if (!empty($this->locks[$row['cmid']])) {
                 $row['notes'][] = get_string('keepslocked', 'report_completiondoctor', $this->names($this->locks[$row['cmid']]));
@@ -180,6 +187,21 @@ class engine {
     }
 
     /**
+     * The main blocker from the diagnosis, or null when the learner completed the course.
+     *
+     * Always matches the first entry of the verdict from diagnose() (or the verdict message
+     * when all requirements look met and no task problem explains the delay).
+     *
+     * @return array|null With key, label, order and text, or null when complete.
+     */
+    public function main_blocker(): ?array {
+        if (!$this->diagnosed) {
+            $this->diagnose();
+        }
+        return $this->mainblocker;
+    }
+
+    /**
      * Section 1: the chain of settings that must be on: site, course, criteria.
      *
      * @return array
@@ -196,9 +218,15 @@ class engine {
         );
         if (!$siteenabled) {
             $advancedfeatures = new moodle_url('/admin/settings.php', ['section' => 'optionalsubsystems']);
-            $this->add_problem('site', self::ORDER_SITE, get_string('chainsitedisabled', 'report_completiondoctor'), [
-                $this->admin_link($advancedfeatures, 'linkadvancedfeatures'),
-            ], 'askadmin');
+            $this->add_problem(
+                'site',
+                self::ORDER_SITE,
+                get_string('chainsitedisabled', 'report_completiondoctor'),
+                [$this->admin_link($advancedfeatures, 'linkadvancedfeatures')],
+                'askadmin',
+                'site',
+                get_string('scangroupsite', 'report_completiondoctor')
+            );
         }
 
         $courseenabled = !empty($this->course->enablecompletion);
@@ -209,9 +237,15 @@ class engine {
                            : get_string('disabled', 'report_completiondoctor')
         );
         if ($siteenabled && !$courseenabled) {
-            $this->add_problem('course', self::ORDER_COURSE, get_string('chaincoursedisabled', 'report_completiondoctor'), [
-                $this->course_link(new moodle_url('/course/edit.php', ['id' => $this->course->id]), 'linkcoursesettings'),
-            ], 'askeditor');
+            $this->add_problem(
+                'course',
+                self::ORDER_COURSE,
+                get_string('chaincoursedisabled', 'report_completiondoctor'),
+                [$this->course_link(new moodle_url('/course/edit.php', ['id' => $this->course->id]), 'linkcoursesettings')],
+                'askeditor',
+                'course',
+                get_string('scangroupcourse', 'report_completiondoctor')
+            );
         }
 
         $this->tracking = $siteenabled && $courseenabled;
@@ -230,9 +264,18 @@ class engine {
                          : get_string('notset', 'report_completiondoctor')
         );
         if (!$hascriteria) {
-            $this->add_problem('criteria', self::ORDER_NO_CRITERIA, get_string('chainnocriteria', 'report_completiondoctor'), [
-                $this->course_link(new moodle_url('/course/completion.php', ['id' => $this->course->id]), 'linkcompletionsettings'),
-            ], 'askeditor');
+            $this->add_problem(
+                'criteria',
+                self::ORDER_NO_CRITERIA,
+                get_string('chainnocriteria', 'report_completiondoctor'),
+                [$this->course_link(
+                    new moodle_url('/course/completion.php', ['id' => $this->course->id]),
+                    'linkcompletionsettings'
+                )],
+                'askeditor',
+                'nocriteria',
+                get_string('scangroupnocriteria', 'report_completiondoctor')
+            );
         }
 
         return ['rows' => $rows];
@@ -416,6 +459,8 @@ class engine {
                 'missing' => [],
                 'anyof' => get_string('blockeranyof', 'report_completiondoctor', $a),
                 'options' => $group,
+                'criteriatype' => $group[0]->criteriatype,
+                'typelabel' => $group[0]->type,
             ];
         }
         $missing = array_values(array_filter($group, fn(\stdClass $item): bool => !$item->met));
@@ -425,6 +470,8 @@ class engine {
             'missing' => $missing,
             'anyof' => null,
             'options' => $group,
+            'criteriatype' => $group[0]->criteriatype,
+            'typelabel' => $group[0]->type,
         ];
     }
 
@@ -444,7 +491,13 @@ class engine {
                     'all' => $part->anyof === null,
                 ], $parts);
                 $text = get_string('blockeranyofcriteria', 'report_completiondoctor', $choices);
-                $this->add_any_problem('anycriteria', $text, $groups);
+                $this->add_any_problem(
+                    'anycriteria',
+                    $text,
+                    $groups,
+                    'anycriteria',
+                    get_string('scangroupanycriteria', 'report_completiondoctor')
+                );
             }
             return;
         }
@@ -455,7 +508,13 @@ class engine {
             if ($part->anyof !== null) {
                 // Each option is a group of its own.
                 $groups = array_map(fn(\stdClass $item): array => ['items' => [$item], 'all' => true], $part->options);
-                $this->add_any_problem('anyof' . $index, $part->anyof, $groups);
+                $this->add_any_problem(
+                    'anyof' . $index,
+                    $part->anyof,
+                    $groups,
+                    'anyof:' . $part->criteriatype,
+                    get_string('scangroupanyof', 'report_completiondoctor', $part->typelabel)
+                );
             }
             foreach ($part->missing as $item) {
                 if (!$item->met) {
@@ -476,8 +535,16 @@ class engine {
      * @param string $text The "complete at least one of" sentence.
      * @param array[] $groups The options: each with items (criteria items) and all (whether
      *     every item is needed, or any one).
+     * @param string $groupkey Scan group: the same for every learner with this blocker.
+     * @param string $grouplabel Scan group heading. It must not hold anything about one learner, such as a grade.
      */
-    protected function add_any_problem(string $key, string $text, array $groups): void {
+    protected function add_any_problem(
+        string $key,
+        string $text,
+        array $groups,
+        string $groupkey,
+        string $grouplabel
+    ): void {
         $texts = [$text];
         $actions = [];
         $askid = null;
@@ -499,7 +566,7 @@ class engine {
             }
         }
         $order = $groups && $nevergroups === count($groups) ? self::ORDER_NEVER : self::ORDER_NOT_DONE;
-        $this->add_problem($key, $order, $this->sentences(array_values($texts)), $actions, $askid);
+        $this->add_problem($key, $order, $this->sentences(array_values($texts)), $actions, $askid, $groupkey, $grouplabel);
     }
 
     /**
@@ -521,14 +588,18 @@ class engine {
             return $this->entry(
                 get_string('problemdeleting', 'report_completiondoctor', $item->title),
                 [$completionsettings],
-                'askeditor'
+                'askeditor',
+                'deleting:cm:' . $item->cmid,
+                get_string('scangroupdeleting', 'report_completiondoctor', $item->title)
             );
         }
         if (!$this->completion->is_enabled($cm)) {
             return $this->entry(
                 get_string('problemnotracking', 'report_completiondoctor', $item->title),
                 [$this->settings_link($cm), $completionsettings],
-                'askeditor'
+                'askeditor',
+                'notracking:cm:' . $item->cmid,
+                get_string('scangroupnotracking', 'report_completiondoctor', $item->title)
             );
         }
         foreach ($this->causes[$cm->id] ?? [] as $cause) {
@@ -564,24 +635,52 @@ class engine {
                     );
                 }
                 $text = get_string('problemrole', 'report_completiondoctor', $item->title);
-                $this->add_problem($key, self::ORDER_NOT_DONE, $text, $actions);
+                $this->add_problem(
+                    $key,
+                    self::ORDER_NOT_DONE,
+                    $text,
+                    $actions,
+                    null,
+                    'role:' . $item->id,
+                    get_string('scangrouprole', 'report_completiondoctor', $item->title)
+                );
                 return;
 
             case COMPLETION_CRITERIA_TYPE_SELF:
                 // Learners mark a course complete only with the Self completion block.
                 switch ($this->self_completion_block()) {
                     case 'shown':
-                        $this->add_problem($key, self::ORDER_NOT_DONE, get_string('problemself', 'report_completiondoctor'));
+                        $this->add_problem(
+                            $key,
+                            self::ORDER_NOT_DONE,
+                            get_string('problemself', 'report_completiondoctor'),
+                            [],
+                            null,
+                            'self',
+                            get_string('scangroupself', 'report_completiondoctor')
+                        );
                         break;
                     case 'disabled':
-                        $this->add_problem($key, self::ORDER_NEVER, get_string('problemselfdisabled', 'report_completiondoctor'), [
-                            $this->admin_link(new moodle_url('/admin/blocks.php'), 'linkmanageblocks'),
-                        ], 'askadmin');
+                        $this->add_problem(
+                            $key,
+                            self::ORDER_NEVER,
+                            get_string('problemselfdisabled', 'report_completiondoctor'),
+                            [$this->admin_link(new moodle_url('/admin/blocks.php'), 'linkmanageblocks')],
+                            'askadmin',
+                            'selfdisabled',
+                            get_string('scangroupselfdisabled', 'report_completiondoctor')
+                        );
                         break;
                     default:
-                        $this->add_problem($key, self::ORDER_NEVER, get_string('problemselfnoblock', 'report_completiondoctor'), [
-                            $this->course_link(new moodle_url('/course/view.php', ['id' => $this->course->id]), 'linkcourse'),
-                        ], 'askeditor');
+                        $this->add_problem(
+                            $key,
+                            self::ORDER_NEVER,
+                            get_string('problemselfnoblock', 'report_completiondoctor'),
+                            [$this->course_link(new moodle_url('/course/view.php', ['id' => $this->course->id]), 'linkcourse')],
+                            'askeditor',
+                            'selfnoblock',
+                            get_string('scangroupselfnoblock', 'report_completiondoctor')
+                        );
                 }
                 return;
         }
@@ -593,14 +692,20 @@ class engine {
             COMPLETION_CRITERIA_TYPE_UNENROL => 'hintunenrol',
             COMPLETION_CRITERIA_TYPE_COURSE => 'hintcourse',
         ];
-        $texts = [get_string('blockercriterion', 'report_completiondoctor', (object) [
-            'type' => $item->type,
-            'title' => $item->title,
-        ])];
+        $names = (object) ['type' => $item->type, 'title' => $item->title];
+        $texts = [get_string('blockercriterion', 'report_completiondoctor', $names)];
         if (isset($hints[$item->criteriatype])) {
             $texts[] = get_string($hints[$item->criteriatype], 'report_completiondoctor');
         }
-        $this->add_problem($key, self::ORDER_NOT_DONE, $this->sentences($texts));
+        $this->add_problem(
+            $key,
+            self::ORDER_NOT_DONE,
+            $this->sentences($texts),
+            [],
+            null,
+            'criterion:' . $item->id,
+            get_string('scangroupcriterion', 'report_completiondoctor', $names)
+        );
     }
 
     /**
@@ -615,7 +720,15 @@ class engine {
         $cm = $this->modinfo->cms[$item->cmid] ?? null;
         $never = $this->never_cause($item);
         if ($never !== null && ($cm === null || $cm->deletioninprogress || !$this->completion->is_enabled($cm))) {
-            $this->add_problem($key, self::ORDER_NEVER, $never['base'], $never['actions'], $never['askid']);
+            $this->add_problem(
+                $key,
+                self::ORDER_NEVER,
+                $never['base'],
+                $never['actions'],
+                $never['askid'],
+                $never['groupkey'],
+                $never['grouplabel']
+            );
             return;
         }
 
@@ -624,6 +737,8 @@ class engine {
         if ($causes) {
             usort($causes, fn(array $a, array $b): int => $a['order'] <=> $b['order']);
             $order = $causes[0]['order'];
+            $groupkey = $causes[0]['groupkey'];
+            $grouplabel = $causes[0]['grouplabel'];
             $texts = array_column($causes, 'base');
             $actions = array_merge([], ...array_column($causes, 'actions'));
             foreach ($causes as $cause) {
@@ -631,13 +746,16 @@ class engine {
             }
         } else {
             $order = self::ORDER_NOT_DONE;
+            $kind = $cm && $cm->completion == COMPLETION_TRACKING_MANUAL ? 'notdonemanual' : 'notdone';
+            $groupkey = $kind . ':cm:' . $item->cmid;
+            $grouplabel = get_string('scangroup' . $kind, 'report_completiondoctor', $item->title);
             $texts = [$this->not_done_text($cm, $item->title)];
             $actions = [$cm ? $this->link($cm->url, 'linkactivity', $item->title) : null];
         }
         if (!empty($this->locks[$item->cmid])) {
             $texts[] = get_string('alsolocks', 'report_completiondoctor', $this->names($this->locks[$item->cmid]));
         }
-        $this->add_problem($key, $order, $this->sentences($texts), $actions, $askid);
+        $this->add_problem($key, $order, $this->sentences($texts), $actions, $askid, $groupkey, $grouplabel);
     }
 
     /**
@@ -826,9 +944,15 @@ class engine {
                 if ($others) {
                     $cause[] = get_string('stilltodo', 'report_completiondoctor', $this->names($others));
                 }
-                $this->add_cause($cm, self::ORDER_GRADE, $this->sentences($cause), [
-                    $this->link($cm->url, 'linkactivity', $values->activity),
-                ]);
+                $this->add_cause(
+                    $cm,
+                    self::ORDER_GRADE,
+                    $this->sentences($cause),
+                    [$this->link($cm->url, 'linkactivity', $values->activity)],
+                    null,
+                    'grade:cm:' . $cm->id,
+                    get_string('scangroupgrade', 'report_completiondoctor', $values->activity)
+                );
             }
         } else {
             $notes[] = get_string('nogradeyet', 'report_completiondoctor');
@@ -921,7 +1045,9 @@ class engine {
                             'linkcompletionsettings'
                         ),
                     ],
-                    'askeditor'
+                    'askeditor',
+                    'hidden' . $kind . ':cm:' . $cm->id,
+                    get_string('scangrouphidden' . $kind, 'report_completiondoctor', $name)
                 );
                 continue;
             }
@@ -939,9 +1065,15 @@ class engine {
                     get_string('blockedpermissiondetail', 'report_completiondoctor'),
                     $needed
                 );
-                $this->add_cause($cm, self::ORDER_NEVER, get_string('problemnoaccess', 'report_completiondoctor', $name), [
-                    $this->permissions_link($cm),
-                ], 'askeditor');
+                $this->add_cause(
+                    $cm,
+                    self::ORDER_NEVER,
+                    get_string('problemnoaccess', 'report_completiondoctor', $name),
+                    [$this->permissions_link($cm)],
+                    'askeditor',
+                    'noaccess:cm:' . $cm->id,
+                    get_string('scangroupnoaccess', 'report_completiondoctor', $name)
+                );
                 continue;
             }
 
@@ -976,28 +1108,42 @@ class engine {
      */
     protected function add_restriction_cause(\cm_info $cm, $holder, array &$rows): void {
         $name = $this->cm_name($cm);
+        $holderkey = ($holder instanceof \section_info ? 's' : 'c') . $holder->id;
         if ($holder instanceof \section_info) {
             $reason = $this->restriction_text($holder->availableinfo, new \core_availability\info_section($holder));
             $edit = $this->section_settings_link($holder);
             // A subsection keeps its restriction on its own section (mod/subsection/lib.php).
             $stringid = $holder->is_delegated() ? 'problemrestrictedsubsection' : 'problemrestrictedsection';
+            $sectionname = $this->section_name($holder);
             $text = get_string($stringid, 'report_completiondoctor', (object) [
                 'activity' => $name,
-                'section' => $this->section_name($holder),
+                'section' => $sectionname,
                 'reason' => $this->sentence($reason),
             ]);
+            $restrictedlabel = get_string(
+                $holder->is_delegated() ? 'scangrouprestrictedsubsection' : 'scangrouprestrictedsection',
+                'report_completiondoctor',
+                (object) ['activity' => $name, 'section' => $sectionname]
+            );
         } else {
             $reason = $this->restriction_text($holder->availableinfo, new \core_availability\info_module($holder));
             $edit = $this->settings_link($holder);
             $stringid = $holder->id == $cm->id ? 'problemrestricted' : 'problemrestrictedsubsection';
+            $holdername = $this->cm_name($holder);
             $text = get_string($stringid, 'report_completiondoctor', (object) [
                 'activity' => $name,
-                'section' => $this->cm_name($holder),
+                'section' => $holdername,
                 'reason' => $this->sentence($reason),
             ]);
+            $restrictedlabel = $holder->id == $cm->id
+                ? get_string('scangrouprestricted', 'report_completiondoctor', $name)
+                : get_string('scangrouprestrictedsubsection', 'report_completiondoctor', (object) [
+                    'activity' => $name,
+                    'section' => $holdername,
+                ]);
             $label = $holder->id == $cm->id
                 ? get_string('blockedactivity', 'report_completiondoctor', (object) ['activity' => $name])
-                : get_string('blockedsection', 'report_completiondoctor', (object) ['section' => $this->cm_name($holder)]);
+                : get_string('blockedsection', 'report_completiondoctor', (object) ['section' => $holdername]);
             if (!isset($rows['cm' . $holder->id])) {
                 $rows['cm' . $holder->id] = $this->availability_row($label, $reason, false);
             }
@@ -1014,7 +1160,15 @@ class engine {
             $this->opens[$cm->id] = !$wait || !in_array($wait['kind'], ['never', 'loop', 'cannot'], true);
         }
         if ($wait === null) {
-            $this->add_cause($cm, self::ORDER_RESTRICTED, $text, [$edit], 'askeditorrestriction');
+            $this->add_cause(
+                $cm,
+                self::ORDER_RESTRICTED,
+                $text,
+                [$edit],
+                'askeditorrestriction',
+                'restricted:cm:' . $cm->id . ':' . $holderkey,
+                $restrictedlabel
+            );
             return;
         }
 
@@ -1036,7 +1190,9 @@ class engine {
                     self::ORDER_NEVER,
                     get_string('problemlockedself', 'report_completiondoctor', $a),
                     [$edit],
-                    'askeditor'
+                    'askeditor',
+                    'lockedself:cm:' . $cm->id,
+                    get_string('scangrouplockedself', 'report_completiondoctor', $name)
                 );
                 return;
             }
@@ -1051,7 +1207,9 @@ class engine {
                     self::ORDER_NEVER,
                     get_string('problemlockedloop', 'report_completiondoctor', $a),
                     [$edit],
-                    'askeditor'
+                    'askeditor',
+                    'lockedloop:cm:' . $cm->id,
+                    get_string('scangrouplockedloop', 'report_completiondoctor', $name)
                 );
                 return;
             case 'cannot':
@@ -1068,7 +1226,9 @@ class engine {
                     self::ORDER_NEVER,
                     get_string('problemlockedcannot', 'report_completiondoctor', $a),
                     [$edit],
-                    'askeditor'
+                    'askeditor',
+                    'lockedcannot:cm:' . $cm->id,
+                    get_string('scangrouplockedcannot', 'report_completiondoctor', $a)
                 );
                 return;
             case 'never':
@@ -1081,10 +1241,20 @@ class engine {
                         self::ORDER_NEVER,
                         get_string('problemlockedhidden', 'report_completiondoctor', $a),
                         [$edit],
-                        'askeditor'
+                        'askeditor',
+                        'lockednever:cm:' . $cm->id,
+                        get_string('scangrouplockednever', 'report_completiondoctor', $name)
                     );
                 } else {
-                    $this->add_cause($cm, self::ORDER_NEVER, get_string('problemlockednever', 'report_completiondoctor', $a));
+                    $this->add_cause(
+                        $cm,
+                        self::ORDER_NEVER,
+                        get_string('problemlockednever', 'report_completiondoctor', $a),
+                        [],
+                        null,
+                        'lockednever:cm:' . $cm->id,
+                        get_string('scangrouplockednever', 'report_completiondoctor', $name)
+                    );
                 }
                 return;
         }
@@ -1108,7 +1278,20 @@ class engine {
                 }
             }
         }
-        $this->add_cause($cm, self::ORDER_LOCKED, $this->sentences($texts), $actions);
+        $awaitedids = array_map(fn(\cm_info $other): int => (int) $other->id, $wait['activities']);
+        $this->add_cause(
+            $cm,
+            self::ORDER_LOCKED,
+            $this->sentences($texts),
+            $actions,
+            null,
+            'locked' . $wait['kind'] . ':cm:' . $cm->id . ':' . implode(',', $awaitedids),
+            get_string(
+                $wait['kind'] === 'all' ? 'scangrouplocked' : 'scangrouplockedany',
+                'report_completiondoctor',
+                (object) ['activity' => $name, 'others' => $this->names($names)]
+            )
+        );
     }
 
     /**
@@ -1601,9 +1784,13 @@ class engine {
                 $problem = $this->sentences([$problem, get_string('crondisabledhint', 'report_completiondoctor')]);
             }
             $rows[] = $this->row($label, false, $problem);
-            $this->taskproblems[] = $this->entry($this->labelled($label, $problem), [
-                $this->admin_link(new moodle_url('/admin/settings.php', ['section' => 'taskprocessing']), 'linktaskprocessing'),
-            ]);
+            $this->taskproblems[] = $this->entry(
+                $this->labelled($label, $problem),
+                [$this->admin_link(new moodle_url('/admin/settings.php', ['section' => 'taskprocessing']), 'linktaskprocessing')],
+                null,
+                'task:cron',
+                get_string('scangroupcron', 'report_completiondoctor')
+            );
         }
 
         $tasks = [
@@ -1628,7 +1815,13 @@ class engine {
                     $text = $this->sentences([$text, get_string($hint, 'report_completiondoctor')]);
                 }
                 $detail = $this->note($detail, $text);
-                $this->taskproblems[] = $this->entry($this->labelled($label, $text), [$action]);
+                $this->taskproblems[] = $this->entry(
+                    $this->labelled($label, $text),
+                    [$action],
+                    null,
+                    'task:' . $labelid,
+                    get_string('scangroup' . $labelid, 'report_completiondoctor')
+                );
             } else if ($task->get_next_run_time() > 0) {
                 $nextrun = (int) $task->get_next_run_time();
                 $detail = $this->note($detail, get_string(
@@ -1701,6 +1894,7 @@ class engine {
 
         $blockers = [];
         $tasknote = '';
+        $this->mainblocker = null;
         if ($iscomplete) {
             $message = get_string('verdictcomplete', 'report_completiondoctor');
         } else if ($problems) {
@@ -1710,6 +1904,12 @@ class engine {
             if ($this->taskproblems && $this->tracking) {
                 $tasknote = $this->sentences(array_filter([get_string('verdicttasknote', 'report_completiondoctor'), $askadmin]));
             }
+            $this->mainblocker = [
+                'key' => $problems[0]['groupkey'],
+                'label' => $problems[0]['grouplabel'],
+                'order' => $problems[0]['order'],
+                'text' => $problems[0]['text'],
+            ];
         } else if (
             !$this->pending && !$DB->record_exists_select(
                 'course_completions',
@@ -1718,12 +1918,30 @@ class engine {
             )
         ) {
             $message = get_string('verdictnotrechecked', 'report_completiondoctor');
+            $this->mainblocker = [
+                'key' => 'verdict:notrechecked',
+                'label' => get_string('scangroupnotrechecked', 'report_completiondoctor'),
+                'order' => self::ORDER_LOCKED + 10,
+                'text' => $message,
+            ];
         } else if ($this->taskproblems) {
             $message = get_string('verdictwaitingfortasks', 'report_completiondoctor');
             $blockers = $this->taskproblems;
             $tasknote = $askadmin;
+            $this->mainblocker = [
+                'key' => $this->taskproblems[0]['groupkey'],
+                'label' => $this->taskproblems[0]['grouplabel'],
+                'order' => self::ORDER_LOCKED + 20,
+                'text' => $this->taskproblems[0]['text'],
+            ];
         } else {
             $message = get_string('verdictcompletebutmarked', 'report_completiondoctor');
+            $this->mainblocker = [
+                'key' => 'verdict:pendingtask',
+                'label' => get_string('scangrouppendingtask', 'report_completiondoctor'),
+                'order' => self::ORDER_LOCKED + 30,
+                'text' => $message,
+            ];
         }
 
         return [
@@ -1746,12 +1964,28 @@ class engine {
      * @param string $text Plain text, one or more full sentences.
      * @param array $actions Links from link() and its relatives; nulls are left out.
      * @param string|null $askid String id of whom to ask, said when the viewer gets no link.
+     * @param string $groupkey Scan group: the same for every learner with this blocker.
+     * @param string $grouplabel Scan group heading. It must not hold anything about one learner, such as a grade.
      */
-    protected function add_problem(string $key, int $order, string $text, array $actions = [], ?string $askid = null): void {
+    protected function add_problem(
+        string $key,
+        int $order,
+        string $text,
+        array $actions,
+        ?string $askid,
+        string $groupkey,
+        string $grouplabel
+    ): void {
         if (isset($this->problems[$key])) {
             return;
         }
-        $this->problems[$key] = $this->entry($text, $actions, $askid) + ['order' => $order, 'sequence' => count($this->problems)];
+        $this->problems[$key] = $this->entry(
+            $text,
+            $actions,
+            $askid,
+            $groupkey,
+            $grouplabel
+        ) + ['order' => $order, 'sequence' => count($this->problems)];
     }
 
     /**
@@ -1762,9 +1996,25 @@ class engine {
      * @param string $text Plain text, one or more full sentences that name the activity.
      * @param array $actions Links from link() and its relatives; nulls are left out.
      * @param string|null $askid String id of whom to ask, said when the viewer gets no link.
+     * @param string $groupkey Scan group: the same for every learner with this blocker.
+     * @param string $grouplabel Scan group heading. It must not hold anything about one learner, such as a grade.
      */
-    protected function add_cause(\cm_info $cm, int $order, string $text, array $actions = [], ?string $askid = null): void {
-        $this->causes[$cm->id][] = $this->entry($text, $actions, $askid) + ['order' => $order];
+    protected function add_cause(
+        \cm_info $cm,
+        int $order,
+        string $text,
+        array $actions,
+        ?string $askid,
+        string $groupkey,
+        string $grouplabel
+    ): void {
+        $this->causes[$cm->id][] = $this->entry(
+            $text,
+            $actions,
+            $askid,
+            $groupkey,
+            $grouplabel
+        ) + ['order' => $order];
     }
 
     /**
@@ -1776,9 +2026,17 @@ class engine {
      * @param string $text
      * @param array $actions Links; nulls (links the viewer may not use) and repeats are left out.
      * @param string|null $askid String id of whom to ask when there is no link.
-     * @return array With text, base (the text alone), actions and askid.
+     * @param string $groupkey Scan group: the same for every learner with this blocker.
+     * @param string $grouplabel Scan group heading. It must not hold anything about one learner, such as a grade.
+     * @return array With text, base (the text alone), actions, askid, groupkey and grouplabel.
      */
-    protected function entry(string $text, array $actions = [], ?string $askid = null): array {
+    protected function entry(
+        string $text,
+        array $actions,
+        ?string $askid,
+        string $groupkey,
+        string $grouplabel
+    ): array {
         $unique = [];
         foreach (array_filter($actions) as $action) {
             $unique[$action['url']] = $action;
@@ -1787,7 +2045,14 @@ class engine {
         if (!$unique && $askid !== null) {
             $full = $this->sentences([$text, get_string($askid, 'report_completiondoctor')]);
         }
-        return ['text' => $full, 'base' => $text, 'actions' => array_values($unique), 'askid' => $askid];
+        return [
+            'text' => $full,
+            'base' => $text,
+            'actions' => array_values($unique),
+            'askid' => $askid,
+            'groupkey' => $groupkey,
+            'grouplabel' => $grouplabel,
+        ];
     }
 
     /**

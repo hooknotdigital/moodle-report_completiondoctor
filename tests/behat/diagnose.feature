@@ -86,3 +86,17 @@ Feature: Diagnose why a learner has not completed a course
     When I follow "Sam Student"
     And I follow "Completion Doctor"
     Then I should see "Diagnosis: Sam Student in Course 1"
+
+  @javascript @accessibility
+  Scenario: A teacher opens the course scan from the course and follows a learner to their diagnosis
+    Given I am on the "C1" course page logged in as "teacher1"
+    When I navigate to "Reports > Completion Doctor" in current page administration
+    Then I should see "Course scan"
+    And I should see "1 learner in this course has not completed it."
+    And I should see "1 learner: Activities: at least one criterion is not met"
+    And I should not see "Sue Student"
+    And I should not see "Sid Student"
+    And the ".report-completiondoctor-scan" "css_element" should meet accessibility standards
+    When I follow "Sam Student"
+    Then I should see "Diagnosis: Sam Student in Course 1"
+    And I should see "Activities: complete at least one of Reading A, Reading B"

@@ -1,0 +1,96 @@
+{{!
+    This file is part of Moodle - https://moodle.org/
+
+    Moodle is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    Moodle is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with Moodle.  If not, see <https://www.gnu.org/licenses/>.
+}}
+{{!
+    @template report_completiondoctor/scan
+
+    Course scan listing incomplete learners grouped by their main blocker.
+
+    Context variables required for this template:
+    * empty - Empty state name ('completionoff', 'nocriteria', 'nolearners', 'everyonecomplete') or ''
+    * iscomplete - True when empty state is 'everyonecomplete'
+    * emptymessage - Message shown for an empty state
+    * emptyactions - Optional [{url, label}] links for empty states
+    * summary - Sentence stating which learners and how many are covered
+    * ispaged - True when results span multiple pages
+    * pagingbar - Rendered HTML paging bar when ispaged is true
+    * hasgroups - True when at least one blocker group is present
+    * groups - [{index, heading, count, learners: [{id, name, identity, url, blocker}]}]
+
+    Example context (json):
+    {
+        "empty": "",
+        "iscomplete": false,
+        "emptymessage": "",
+        "emptyactions": [],
+        "summary": "Learners 1 to 25 of 180 in this course who have not completed it. The counts below cover these 25 learners.",
+        "ispaged": false,
+        "pagingbar": "",
+        "hasgroups": true,
+        "groups": [
+            {
+                "index": 0,
+                "heading": "1 learner: grade below the passing grade in Quiz 2",
+                "count": 1,
+                "learners": [
+                    {
+                        "id": 42,
+                        "name": "Sam Student",
+                        "identity": "sam@example.com",
+                        "url": "https://example.com/report/completiondoctor/index.php?courseid=2&userid=42",
+                        "blocker": "Quiz 2: grade 40.00 out of 100.00, below the passing grade of 50.00."
+                    }
+                ]
+            }
+        ]
+    }
+}}
+<div class="report-completiondoctor report-completiondoctor-scan mt-4">
+    <h3>{{#str}} scanheading, report_completiondoctor {{/str}}</h3>
+
+    {{#empty}}
+    <div class="alert {{#iscomplete}}alert-success{{/iscomplete}}{{^iscomplete}}alert-info{{/iscomplete}}">
+        {{emptymessage}}{{#emptyactions}} <a class="alert-link report-completiondoctor-action" href="{{url}}">{{label}}</a>{{/emptyactions}}
+    </div>
+    {{/empty}}
+
+    {{^empty}}
+    <p class="mb-3">{{summary}}</p>
+    {{#ispaged}}{{{pagingbar}}}{{/ispaged}}
+
+    {{#groups}}
+    <h4 id="{{uniqid}}-group-{{index}}">{{heading}}</h4>
+    <table class="table table-sm generaltable mb-4" aria-labelledby="{{uniqid}}-group-{{index}}">
+        <thead>
+            <tr>
+                <th scope="col">{{#str}} selectuser, report_completiondoctor {{/str}}</th>
+                <th scope="col">{{#str}} mainblocker, report_completiondoctor {{/str}}</th>
+            </tr>
+        </thead>
+        <tbody>
+        {{#learners}}
+            <tr>
+                <th scope="row"><a href="{{url}}">{{name}}</a>{{#identity}} <span class="text-muted small">({{.}})</span>{{/identity}}</th>
+                <td>{{blocker}}</td>
+            </tr>
+        {{/learners}}
+        </tbody>
+    </table>
+    {{/groups}}
+
+    {{#ispaged}}{{{pagingbar}}}{{/ispaged}}
+    {{/empty}}
+</div>

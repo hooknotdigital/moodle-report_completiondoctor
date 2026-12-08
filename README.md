@@ -22,11 +22,13 @@ Copy this folder to `report/completiondoctor` (Moodle 4.5 and 5.0) or `public/re
 
 ## Use
 
-- In a course: Reports > Completion Doctor. The course is fixed; pick the learner.
+- In a course: Reports > Completion Doctor. Before you pick a learner, the page shows a course scan of the learners you may diagnose who have not completed the course, grouped by their main blocker with a count, in pages of 25 learners. Each learner links to their full diagnosis, and the Learner field above lets you jump straight to one learner.
 - From a learner's course profile: Reports > Completion Doctor opens the report for that learner, already filled in.
-- For managers: Site administration > Reports > Completion Doctor. Pick the course, press Continue, then pick the learner.
+- For managers: Site administration > Reports > Completion Doctor. Pick the course, press Continue, then review the course scan or pick a learner.
 
-Under the verdict, the report says how many other learners in the course have not completed it, with a link to the course completion report when you may view it. That count covers the learners you may diagnose (see below), says "in your groups" when that is all it covers, and takes one database query.
+On courses with more than 25 incomplete learners, the scan checks 25 learners per page in alphabetical order and states which learners the counts on that page cover. Empty states explain when everyone has completed the course, when no completion criteria are set, when completion tracking is off, or when there are no learners you may see (including a viewer in no group of a separate-groups course). If checking one learner fails, that learner is shown as "could not be checked" without breaking the rest of the page.
+
+Under the verdict on a single-learner diagnosis, the report says how many other learners in the course have not completed it, with a link to the course completion report when you may view it. That count covers the learners you may diagnose (see below), says "in your groups" when that is all it covers, and takes one database query.
 
 When the page is opened for someone you cannot diagnose, it says why: a suspended account, an enrolment that is suspended or ended, not enrolled, a role the course does not track, or, for a viewer limited to their own groups, not in those groups.
 
@@ -70,3 +72,5 @@ Report problems and ask for changes in the GitHub issues of this plugin: https:/
 ## Licence
 
 GNU GPL v3 or later (see LICENSE). Copyright 2026 Hooknot Digital.
+
+The licence covers the code. It does not give permission to use the Hooknot Digital name or logo, or the name Completion Doctor, for a changed version or another product, or to suggest that Hooknot Digital made or supports it. If you share a changed version, keep the copyright notices, say that you changed it, and give it a different name.

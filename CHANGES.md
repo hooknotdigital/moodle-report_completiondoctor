@@ -1,5 +1,15 @@
 # Changes
 
+## 0.5.0 (8 December 2026)
+
+Added:
+
+- Opening a course in Completion Doctor now shows a course scan below the learner selector: every learner you may diagnose who has not completed the course, grouped by their main blocker with a count, in pages of 25 learners, with a link from each learner to their diagnosis.
+- Each blocker uses the same verdict order as the single-learner diagnosis, and the learner's blocker text matches the first entry of their diagnosis.
+- On courses with more than 25 incomplete learners, the scan states plainly which slice of learners the counts cover ("Learners 1 to 25 of 180").
+- Empty states for everyone complete, no criteria set, completion tracking off, and no learners you may see; a learner whose check fails is shown as "could not be checked" without breaking the page.
+- PHPUnit tests for grouping, verdict parity, separate groups, suspended learners, paging, a failing learner and every empty state, plus a Behat scenario from the course to the scan to a learner.
+
 ## 0.4.2 (21 November 2026)
 
 Fixed:

@@ -1589,6 +1589,35 @@ final class engine_test extends \advanced_testcase {
         $this->assertStringContainsString(s(get_string('problemhidden', 'report_completiondoctor', 'Old induction video')), $html);
     }
 
+    /**
+     * The main blocker accessor returns null when complete and otherwise matches the first entry
+     * of the verdict (or the verdict message when requirements look met without task problems).
+     */
+    public function test_main_blocker_matches_verdict_first_entry(): void {
+        [$course, $user, $cms] = $this->course_with_activity_criteria(['Reading', 'Hidden']);
+        set_coursemodule_visible($cms['Hidden'], 0);
+        $engine = new engine(get_course($course->id), $user);
+        $data = $engine->diagnose();
+        $main = $engine->main_blocker();
+        $this->assertNotNull($main);
+        $this->assertSame($data['verdict']['blockers'][0]['text'], $main['text']);
+
+        // When requirements look met and a task is overdue, main_blocker matches the task blocker.
+        [$course2, $user2] = $this->course_with_requirements_met();
+        set_config('cron_enabled', 0);
+        $engine2 = new engine(get_course($course2->id), $user2);
+        $data2 = $engine2->diagnose();
+        $this->assertSame($data2['verdict']['blockers'][0]['text'], $engine2->main_blocker()['text']);
+        set_config('cron_enabled', 1);
+
+        // When complete, main_blocker returns null.
+        [$course3, $user3, $cms3] = $this->course_with_activity_criteria(['Done page']);
+        $this->complete_activity($course3, $cms3['Done page'], $user3);
+        (new \completion_completion(['course' => $course3->id, 'userid' => $user3->id]))->mark_complete();
+        $engine3 = new engine(get_course($course3->id), $user3);
+        $this->assertNull($engine3->main_blocker());
+    }
+
     // Helpers.
 
     /**

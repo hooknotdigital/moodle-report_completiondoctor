@@ -244,4 +244,50 @@ final class learners_test extends \advanced_testcase {
         $this->assertSame('Sam Student (sam@example.com, S17)', learners::label($user, ['email', 'department', 'idnumber']));
         $this->assertSame('Sam Student', learners::label($user, []));
     }
+
+    /**
+     * Incomplete learners are paged in a stable order, exclude completed and suspended users,
+     * and respect separate groups.
+     */
+    public function test_incomplete_page_and_count_for_course(): void {
+        $this->resetAfterTest();
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course([
+            'enablecompletion' => 1,
+            'groupmode' => SEPARATEGROUPS,
+            'groupmodeforce' => 1,
+        ]);
+        $group1 = $generator->create_group(['courseid' => $course->id]);
+        $group2 = $generator->create_group(['courseid' => $course->id]);
+        $teacher = $generator->create_and_enrol($course, 'teacher');
+        $generator->create_group_member(['groupid' => $group1->id, 'userid' => $teacher->id]);
+
+        $a = $generator->create_and_enrol($course, 'student', ['lastname' => 'Alpha']);
+        $b = $generator->create_and_enrol($course, 'student', ['lastname' => 'Beta']);
+        $c = $generator->create_and_enrol($course, 'student', ['lastname' => 'Gamma']);
+        $done = $generator->create_and_enrol($course, 'student', ['lastname' => 'Delta']);
+        $other = $generator->create_and_enrol($course, 'student', ['lastname' => 'Epsilon']);
+        $suspended = $generator->create_and_enrol($course, 'student', ['lastname' => 'Zeta', 'suspended' => 1]);
+        foreach ([$a, $b, $c, $done, $suspended] as $member) {
+            $generator->create_group_member(['groupid' => $group1->id, 'userid' => $member->id]);
+        }
+        $generator->create_group_member(['groupid' => $group2->id, 'userid' => $other->id]);
+        (new \completion_completion(['course' => $course->id, 'userid' => $done->id]))->mark_complete();
+        $course = get_course($course->id);
+
+        $this->setUser($teacher);
+        $this->assertSame(4, learners::count_for_course($course));
+        $page0 = learners::incomplete_page($course, 0, 2);
+        $this->assertSame(3, $page0->total);
+        $this->assertSame(0, $page0->page);
+        $this->assertSame([(int) $a->id, (int) $b->id], array_map('intval', array_keys($page0->users)));
+
+        $page1 = learners::incomplete_page($course, 1, 2);
+        $this->assertSame(1, $page1->page);
+        $this->assertSame([(int) $c->id], array_map('intval', array_keys($page1->users)));
+
+        $this->setUser($generator->create_and_enrol($course, 'editingteacher'));
+        $this->assertSame(5, learners::count_for_course($course));
+        $this->assertSame(4, learners::incomplete_page($course, 0, 2)->total);
+    }
 }

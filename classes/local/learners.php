@@ -43,6 +43,9 @@ class learners {
     /** @var int The fewest characters a search needs. */
     public const SEARCH_MIN_LENGTH = 2;
 
+    /** @var int Learners per page in the course scan. */
+    public const SCAN_PAGE_SIZE = 25;
+
     /**
      * Learners in a course, with name and identity fields.
      *
@@ -144,6 +147,60 @@ class learners {
     }
 
     /**
+     * How many learners in the course this viewer may diagnose.
+     *
+     * @param \stdClass $course Course record.
+     * @return int
+     */
+    public static function count_for_course(\stdClass $course): int {
+        $shared = self::conditions($course);
+        if ($shared === null) {
+            return 0;
+        }
+        [$conditions, $params] = $shared;
+        return (new \completion_info($course))->get_num_tracked_users(implode(' AND ', $conditions), $params);
+    }
+
+    /**
+     * One page of learners in the course who have not completed it, in a stable order.
+     *
+     * Never loads the whole course at once. Clamps out-of-range page numbers to the
+     * available pages.
+     *
+     * @param \stdClass $course Course record.
+     * @param int $page Zero-based page index.
+     * @param int $perpage Learners per page.
+     * @return \stdClass With users (records keyed by id, sorted by last name, first name, id),
+     *     total (incomplete learners the viewer may diagnose), page (clamped) and perpage.
+     */
+    public static function incomplete_page(\stdClass $course, int $page = 0, int $perpage = self::SCAN_PAGE_SIZE): \stdClass {
+        $perpage = max(1, $perpage);
+        $result = (object) ['users' => [], 'total' => 0, 'page' => 0, 'perpage' => $perpage];
+        $shared = self::incomplete_conditions($course);
+        if ($shared === null) {
+            return $result;
+        }
+        [$conditions, $params] = $shared;
+        $where = implode(' AND ', $conditions);
+        $completion = new \completion_info($course);
+        $total = (int) $completion->get_num_tracked_users($where, $params);
+        if ($total === 0) {
+            return $result;
+        }
+
+        $totalpages = (int) ceil($total / $perpage);
+        $page = max(0, min($page, $totalpages - 1));
+        $context = \context_course::instance($course->id);
+        $sort = 'u.lastname ASC, u.firstname ASC, u.id ASC';
+        $users = $completion->get_tracked_users($where, $params, 0, $sort, $page * $perpage, $perpage, $context);
+
+        $result->users = $users;
+        $result->total = $total;
+        $result->page = $page;
+        return $result;
+    }
+
+    /**
      * How many other learners in the course have not completed it.
      *
      * One COUNT query over the learners this viewer may diagnose.
@@ -153,18 +210,13 @@ class learners {
      * @return int
      */
     public static function count_not_completed(\stdClass $course, int $userid): int {
-        $shared = self::conditions($course);
+        $shared = self::incomplete_conditions($course);
         if ($shared === null) {
             return 0;
         }
         [$conditions, $params] = $shared;
         $conditions[] = 'u.id <> :cdexcluded';
-        $conditions[] = 'NOT EXISTS (
-            SELECT 1
-              FROM {course_completions} cc
-             WHERE cc.userid = u.id AND cc.course = :cdcourseid AND cc.timecompleted > 0
-        )';
-        $params += ['cdexcluded' => $userid, 'cdcourseid' => $course->id];
+        $params['cdexcluded'] = $userid;
 
         return (new \completion_info($course))->get_num_tracked_users(implode(' AND ', $conditions), $params);
     }
@@ -243,13 +295,25 @@ class learners {
      * @return string Plain text: the full name, then the identity fields in brackets.
      */
     public static function label(\stdClass $user, array $identityfields): string {
+        $identity = self::identity($user, $identityfields);
+        return fullname($user) . ($identity !== '' ? ' (' . $identity . ')' : '');
+    }
+
+    /**
+     * Identity fields the viewer may see for a learner, joined with commas.
+     *
+     * @param \stdClass $user User record with identity fields.
+     * @param string[] $identityfields Identity fields the viewer may see.
+     * @return string Plain text, empty when no allowed field has a value.
+     */
+    public static function identity(\stdClass $user, array $identityfields): string {
         $identity = [];
         foreach ($identityfields as $field) {
             if (isset($user->$field) && $user->$field !== '') {
                 $identity[] = $user->$field;
             }
         }
-        return fullname($user) . ($identity ? ' (' . implode(', ', $identity) . ')' : '');
+        return implode(', ', $identity);
     }
 
     /**
@@ -274,6 +338,27 @@ class learners {
         }
         [$insql, $params] = $DB->get_in_or_equal($groupids, SQL_PARAMS_NAMED, 'cdgroup');
         $conditions[] = "u.id IN (SELECT gm.userid FROM {groups_members} gm WHERE gm.groupid {$insql})";
+        return [$conditions, $params];
+    }
+
+    /**
+     * Shared conditions for learners who have not completed the course.
+     *
+     * @param \stdClass $course Course record.
+     * @return array|null [conditions, params], or null when the viewer may diagnose nobody.
+     */
+    protected static function incomplete_conditions(\stdClass $course): ?array {
+        $shared = self::conditions($course);
+        if ($shared === null) {
+            return null;
+        }
+        [$conditions, $params] = $shared;
+        $conditions[] = 'NOT EXISTS (
+            SELECT 1
+              FROM {course_completions} cc
+             WHERE cc.userid = u.id AND cc.course = :cdcourseid AND cc.timecompleted > 0
+        )';
+        $params['cdcourseid'] = $course->id;
         return [$conditions, $params];
     }
 }

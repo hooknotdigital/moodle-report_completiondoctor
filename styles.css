@@ -54,3 +54,14 @@
 .report-completiondoctor > h3:focus {
     outline: 0;
 }
+
+/* Long email addresses and activity names wrap inside the scan table at 390 px. */
+.report-completiondoctor-scan th,
+.report-completiondoctor-scan td {
+    overflow-wrap: anywhere;
+}
+
+/* Learner links in the scan table stay underlined in every theme. */
+.report-completiondoctor-scan th a {
+    text-decoration: underline;
+}

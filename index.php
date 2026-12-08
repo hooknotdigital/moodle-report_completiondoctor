@@ -29,6 +29,7 @@ require_once($CFG->libdir . '/adminlib.php');
 
 $courseid = optional_param('courseid', 0, PARAM_INT);
 $userid = optional_param('userid', 0, PARAM_INT);
+$page = max(0, optional_param('page', 0, PARAM_INT));
 
 // The site home is not a course with learners: ask for a course instead.
 if ($courseid == SITEID) {
@@ -50,7 +51,7 @@ if ($courseid) {
     $context = context_course::instance($course->id);
     require_capability('report/completiondoctor:view', $context);
     $url->param('courseid', $courseid);
-    $PAGE->set_url(new moodle_url($url, array_filter(['userid' => $userid])));
+    $PAGE->set_url(new moodle_url($url, array_filter(['userid' => $userid, 'page' => $userid ? 0 : $page])));
     $PAGE->set_pagelayout('report');
     $PAGE->set_heading(format_string($course->fullname, true, ['context' => $context]));
     array_unshift($title, format_string($course->shortname, true, ['context' => $context]));
@@ -74,7 +75,7 @@ $form->set_data(['courseid' => $courseid, 'userid' => $user ? $userid : null]);
 echo $OUTPUT->header();
 echo $OUTPUT->heading(get_string('pluginname', 'report_completiondoctor'));
 
-if ($course && !learners::can_diagnose_anyone($course)) {
+if ($course && $userid && !learners::can_diagnose_anyone($course)) {
     echo $OUTPUT->notification(get_string('nogroupsnotice', 'report_completiondoctor'), 'info', false);
 }
 
@@ -108,6 +109,13 @@ if ($user) {
     echo $OUTPUT->render_from_template('report_completiondoctor/report', $data);
 } else if ($course && $userid) {
     echo $OUTPUT->notification(learners::why_not($course, $userid), 'warning', false);
+} else if ($course) {
+    $scan = new \report_completiondoctor\local\scan($course);
+    $data = $scan->run($page);
+    if ($data['ispaged']) {
+        $data['pagingbar'] = $OUTPUT->paging_bar($data['total'], $data['page'], $data['perpage'], $url);
+    }
+    echo $OUTPUT->render_from_template('report_completiondoctor/scan', $data);
 }
 
 echo $OUTPUT->footer();
