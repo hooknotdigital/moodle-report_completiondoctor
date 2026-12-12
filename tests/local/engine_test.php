@@ -24,6 +24,10 @@ require_once($CFG->libdir . '/gradelib.php');
 require_once($CFG->dirroot . '/completion/criteria/completion_criteria_self.php');
 require_once($CFG->dirroot . '/completion/criteria/completion_criteria_activity.php');
 require_once($CFG->dirroot . '/completion/criteria/completion_criteria_role.php');
+require_once($CFG->dirroot . '/mod/quiz/lib.php');
+require_once($CFG->dirroot . '/mod/quiz/locallib.php');
+require_once($CFG->dirroot . '/mod/scorm/lib.php');
+require_once($CFG->dirroot . '/mod/scorm/locallib.php');
 
 // The attribute comes before the docblock: moodle-cs reads @covers from a docblock directly above the
 // class when it checks against Moodle 4.5, and PHPUnit 11 (Moodle 5.x) reads the attribute.
@@ -1902,5 +1906,725 @@ final class engine_test extends \advanced_testcase {
      */
     private function grade(\stdClass $course, \stdClass $assign, \stdClass $user, float $grade): void {
         $this->grade_item($course, $assign)->update_final_grade($user->id, $grade, 'test');
+    }
+
+    /**
+     * Q1: Quiz needing a pass grade with no attempts left and "all attempts" off blocks completion.
+     */
+    public function test_quiz_q1_no_attempts_left_and_exhausted_off(): void {
+        global $DB;
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $blocked = $generator->create_and_enrol($course, 'student');
+        $passed = $generator->create_and_enrol($course, 'student');
+
+        [$quiz, $cm] = $this->create_test_quiz($course, [
+            'name' => 'Final Quiz',
+            'attempts' => 1,
+            'gradepass' => 50,
+            'completionusegrade' => 1,
+            'completionpassgrade' => 1,
+            'completionattemptsexhausted' => 0,
+        ]);
+
+        // Blocked learner fails their single allowed attempt.
+        $this->finish_quiz_attempt($quiz, $blocked, [1 => ['answer' => '0']]);
+        $data = $this->diagnose($course, $blocked);
+
+        $matches = $this->blockers_containing($data, 'can never complete it');
+        $this->assertCount(1, $matches);
+        $this->assertStringContainsString('or all available attempts completed', $matches[0]);
+        // Q1 explains why it cannot be fixed by trying again, ahead of Q6's failing grade note.
+        $this->assertLessThan(
+            strpos($matches[0], 'below the passing grade'),
+            strpos($matches[0], 'can never complete it')
+        );
+        $urls = array_column($data['verdict']['blockers'][0]['actions'], 'url');
+        $this->assertNotEmpty(array_filter($urls, fn(string $u): bool => str_contains($u, '/mod/quiz/overrides.php')));
+        $this->assertNotEmpty(array_filter($urls, fn(string $u): bool => str_contains($u, '/course/modedit.php')));
+
+        // Learner who passed on the same quiz does not trigger Q1.
+        $this->finish_quiz_attempt($quiz, $passed, [1 => ['answer' => '3.14']]);
+        $passeddata = $this->diagnose($course, $passed);
+        $this->assertEmpty($this->blockers_containing($passeddata, 'can never complete it'));
+        $this->assertEmpty($passeddata['verdict']['blockers']);
+
+        // A learner who passed but still has another rule to do is not told they can never complete it.
+        [$viewquiz, $viewcm] = $this->create_test_quiz($course, [
+            'name' => 'Viewed Quiz',
+            'attempts' => 1,
+            'gradepass' => 50,
+            'completionview' => 1,
+            'completionusegrade' => 1,
+            'completionpassgrade' => 1,
+            'completionattemptsexhausted' => 0,
+        ]);
+        $this->finish_quiz_attempt($viewquiz, $passed, [1 => ['answer' => '3.14']]);
+        $viewdata = $this->diagnose($course, $passed);
+        $this->assertEmpty($this->blockers_containing($viewdata, 'can never complete it'));
+
+        // Granting a user override for another attempt clears Q1 while Q6 remains.
+        $DB->insert_record('quiz_overrides', ['quiz' => $quiz->id, 'userid' => $blocked->id, 'attempts' => 2]);
+        $afteroverride = $this->diagnose($course, $blocked);
+        $this->assertEmpty($this->blockers_containing($afteroverride, 'can never complete it'));
+        $this->assertCount(1, $this->blockers_containing($afteroverride, 'below the passing grade'));
+    }
+
+    /**
+     * An activity waiting for a quiz that can no longer be completed (Q1, Q2) says so.
+     */
+    public function test_quiz_q1_and_q2_lock_waiting_activities(): void {
+        $generator = $this->getDataGenerator();
+        $course1 = $generator->create_course(['enablecompletion' => 1]);
+        $learner1 = $generator->create_and_enrol($course1, 'student');
+        [$quiz1, $qcm1] = $this->create_test_quiz($course1, [
+            'name' => 'Gate Quiz 1',
+            'attempts' => 1,
+            'gradepass' => 50,
+            'completionusegrade' => 1,
+            'completionpassgrade' => 1,
+            'completionattemptsexhausted' => 0,
+        ]);
+        $passcondition1 = json_encode(\core_availability\tree::get_root_json([
+            \availability_completion\condition::get_json((int) $qcm1->id, COMPLETION_COMPLETE_PASS),
+        ]));
+        $locked1 = $this->page($course1, 'Certificate 1', $passcondition1);
+        $this->add_activity_criteria($course1, [(int) $qcm1->id, (int) $locked1->cmid]);
+
+        $this->finish_quiz_attempt($quiz1, $learner1, [1 => ['answer' => '0']]);
+        $data1 = $this->diagnose($course1, $learner1);
+        $this->assertCount(1, $this->blockers_containing($data1, 'Gate Quiz 1 can no longer be completed by this learner'));
+        $this->assertEmpty($this->blockers_containing($data1, 'has no passing grade to reach'));
+
+        // Same behaviour when the quiz has closed (Q2).
+        $course2 = $generator->create_course(['enablecompletion' => 1]);
+        $learner2 = $generator->create_and_enrol($course2, 'student');
+        [, $qcm2] = $this->create_test_quiz($course2, [
+            'name' => 'Gate Quiz 2',
+            'attempts' => 0,
+            'timeclose' => time() - DAYSECS,
+            'gradepass' => 50,
+            'completionusegrade' => 1,
+            'completionpassgrade' => 1,
+        ]);
+        $passcondition2 = json_encode(\core_availability\tree::get_root_json([
+            \availability_completion\condition::get_json((int) $qcm2->id, COMPLETION_COMPLETE_PASS),
+        ]));
+        $locked2 = $this->page($course2, 'Certificate 2', $passcondition2);
+        $this->add_activity_criteria($course2, [(int) $qcm2->id, (int) $locked2->cmid]);
+
+        $data2 = $this->diagnose($course2, $learner2);
+        $this->assertCount(1, $this->blockers_containing($data2, 'Gate Quiz 2 can no longer be completed by this learner'));
+        $this->assertEmpty($this->blockers_containing($data2, 'has no passing grade to reach'));
+    }
+
+    /**
+     * Q2: Closed quiz blocks completion unless a user override extends the close date.
+     */
+    public function test_quiz_q2_closed_respects_user_overrides(): void {
+        global $DB;
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $closeduser = $generator->create_and_enrol($course, 'student');
+        $extendeduser = $generator->create_and_enrol($course, 'student');
+
+        [$quiz] = $this->create_test_quiz($course, [
+            'name' => 'Closed Quiz',
+            'timeclose' => time() - DAYSECS,
+            'attempts' => 0,
+            'gradepass' => 50,
+            'completionusegrade' => 1,
+            'completionpassgrade' => 1,
+        ]);
+
+        $closeddata = $this->diagnose($course, $closeduser);
+        $this->assertCount(1, $this->blockers_containing($closeddata, 'closed on'));
+        // Unlimited attempts must not trigger Q1 merely because timeclose has passed.
+        $this->assertEmpty($this->blockers_containing($closeddata, 'no attempts left'));
+        $urls = array_column($closeddata['verdict']['blockers'][0]['actions'], 'url');
+        $this->assertNotEmpty(array_filter($urls, fn(string $u): bool => str_contains($u, '/mod/quiz/overrides.php')));
+
+        // User override extending timeclose clears Q2 for the other learner.
+        $DB->insert_record('quiz_overrides', [
+            'quiz' => $quiz->id,
+            'userid' => $extendeduser->id,
+            'timeclose' => time() + DAYSECS,
+        ]);
+        $extendeddata = $this->diagnose($course, $extendeduser);
+        $this->assertEmpty($this->blockers_containing($extendeddata, 'closed on'));
+
+        // A learner who passed before it closed and only has to view it again can still do that.
+        $viewer = $generator->create_and_enrol($course, 'student');
+        [$viewquiz] = $this->create_test_quiz($course, [
+            'name' => 'Closed View Quiz',
+            'attempts' => 0,
+            'completionview' => 1,
+            'completionusegrade' => 1,
+        ]);
+        $this->finish_quiz_attempt($viewquiz, $viewer, [1 => ['answer' => '3.14']]);
+        $DB->set_field('quiz', 'timeclose', time() - DAYSECS, ['id' => $viewquiz->id]);
+        \cache_helper::purge_all();
+        $viewdata = $this->diagnose($course, $viewer);
+        $this->assertEmpty($this->blockers_containing($viewdata, 'Closed View Quiz closed on'));
+    }
+
+    /**
+     * Q3: An inprogress or overdue attempt reports the unsubmitted attempt and active grace period.
+     */
+    public function test_quiz_q3_open_and_overdue_attempts(): void {
+        global $DB;
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $openuser = $generator->create_and_enrol($course, 'student');
+        $submitteduser = $generator->create_and_enrol($course, 'student');
+
+        [$quiz, $cm] = $this->create_test_quiz($course, [
+            'name' => 'Open Quiz',
+            'timeclose' => time() - HOURSECS,
+            'overduehandling' => 'graceperiod',
+            'graceperiod' => 2 * DAYSECS,
+            'completionusegrade' => 1,
+        ]);
+
+        $attempt = $this->start_quiz_attempt($quiz, $openuser);
+        $DB->set_field('quiz_attempts', 'state', \mod_quiz\quiz_attempt::OVERDUE, ['id' => $attempt->get_attemptid()]);
+        $DB->set_field('quiz_attempts', 'timestart', time() - 2 * HOURSECS, ['id' => $attempt->get_attemptid()]);
+
+        $data = $this->diagnose($course, $openuser);
+        $matches = $this->blockers_containing($data, 'only submitted attempts count');
+        $this->assertCount(1, $matches);
+        $this->assertStringContainsString('grace period ends on', $matches[0]);
+        // Active grace period keeps Q2 from firing prematurely.
+        $this->assertEmpty($this->blockers_containing($data, 'closed on'));
+
+        // A learner who submitted and finished the quiz does not trigger Q3.
+        $this->finish_quiz_attempt($quiz, $submitteduser, [1 => ['answer' => '3.14']]);
+        $submitteddata = $this->diagnose($course, $submitteduser);
+        $this->assertEmpty($this->blockers_containing($submitteddata, 'only submitted attempts count'));
+        $this->assertEmpty($submitteddata['verdict']['blockers']);
+    }
+
+    /**
+     * Q4: A finished attempt with questions needing manual grading says how many and links to grading.
+     */
+    public function test_quiz_q4_waiting_for_manual_grading(): void {
+        global $DB;
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $waiting = $generator->create_and_enrol($course, 'student');
+        $graded = $generator->create_and_enrol($course, 'student');
+
+        [$quiz, $cm] = $this->create_test_quiz($course, [
+            'name' => 'Essay Quiz',
+            'attempts' => 1,
+            'gradepass' => 50,
+            'completionusegrade' => 1,
+            'completionpassgrade' => 1,
+        ], 'essay');
+
+        $this->finish_quiz_attempt($quiz, $waiting, [
+            1 => ['answer' => 'Detailed essay answer', 'answerformat' => FORMAT_HTML],
+        ]);
+        $data = $this->diagnose($course, $waiting);
+
+        $matches = $this->blockers_containing($data, 'waiting for a teacher to grade 1 question');
+        $this->assertCount(1, $matches);
+        $this->assertEmpty($this->blockers_containing($data, 'can never complete it'));
+        $urls = array_column($data['verdict']['blockers'][0]['actions'], 'url');
+        $this->assertNotEmpty(array_filter(
+            $urls,
+            fn(string $u): bool => str_contains($u, '/mod/quiz/report.php') && str_contains($u, 'mode=grading')
+        ));
+
+        // Once the essay is manually graded, Q4 no longer applies.
+        $attempt = $this->finish_quiz_attempt($quiz, $graded, [
+            1 => ['answer' => 'Passing essay answer', 'answerformat' => FORMAT_HTML],
+        ]);
+        $quba = \question_engine::load_questions_usage_by_activity($attempt->get_uniqueid());
+        $quba->manual_grade(1, 'Well argued.', 1.0, FORMAT_HTML);
+        \question_engine::save_questions_usage_by_activity($quba);
+        $DB->set_field('quiz_attempts', 'sumgrades', $quba->get_total_mark(), ['id' => $attempt->get_attemptid()]);
+        \mod_quiz\quiz_settings::create((int) $quiz->id)->get_grade_calculator()->recompute_all_final_grades();
+        quiz_update_grades($quiz, (int) $graded->id);
+        (new \completion_info(get_course($course->id)))->update_state($cm, COMPLETION_UNKNOWN, (int) $graded->id);
+
+        $gradeddata = $this->diagnose($course, $graded);
+        $this->assertEmpty($this->blockers_containing($gradeddata, 'waiting for a teacher to grade'));
+        $this->assertEmpty($gradeddata['verdict']['blockers']);
+    }
+
+    /**
+     * From Moodle 5.0 a submitted attempt waits to be graded in the background: say so, and
+     * do not call the quiz closed or out of attempts while it waits.
+     */
+    public function test_quiz_submitted_attempt_waiting_for_grading(): void {
+        if (!defined('\mod_quiz\quiz_attempt::SUBMITTED')) {
+            $this->markTestSkipped('Moodle 4.5 grades an attempt as soon as it is submitted.');
+        }
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $learner = $generator->create_and_enrol($course, 'student');
+        [$quiz] = $this->create_test_quiz($course, [
+            'name' => 'Background Quiz',
+            'attempts' => 1,
+            'timeclose' => time() + HOURSECS,
+            'gradepass' => 50,
+            'completionusegrade' => 1,
+            'completionpassgrade' => 1,
+            'completionattemptsexhausted' => 0,
+        ]);
+        $attemptobj = $this->start_quiz_attempt($quiz, $learner);
+        $timenow = time();
+        $attemptobj->process_submitted_actions($timenow, false, [1 => ['answer' => '0']]);
+        \mod_quiz\quiz_attempt::create($attemptobj->get_attemptid())->process_submit($timenow, false);
+
+        $data = $this->diagnose($course, $learner);
+        $this->assertCount(1, $this->blockers_containing($data, 'is waiting for Moodle to grade it'));
+        $this->assertEmpty($this->blockers_containing($data, 'can never complete it'));
+    }
+
+    /**
+     * Q5: Fewer finished attempts than completionminattempts reports progress towards the requirement.
+     */
+    public function test_quiz_q5_minimum_attempts(): void {
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $one = $generator->create_and_enrol($course, 'student');
+        $two = $generator->create_and_enrol($course, 'student');
+
+        [$quiz, $cm] = $this->create_test_quiz($course, [
+            'name' => 'Practice Quiz',
+            'attempts' => 0,
+            'completionminattempts' => 2,
+        ]);
+
+        $this->finish_quiz_attempt($quiz, $one, [1 => ['answer' => '3.14']], 1);
+        $onedata = $this->diagnose($course, $one);
+        $this->assertCount(1, $this->blockers_containing($onedata, '1 of 2 required attempts done'));
+
+        $this->finish_quiz_attempt($quiz, $two, [1 => ['answer' => '3.14']], 1);
+        $this->finish_quiz_attempt($quiz, $two, [1 => ['answer' => '3.14']], 2);
+        (new \completion_info(get_course($course->id)))->update_state($cm, COMPLETION_UNKNOWN, (int) $two->id);
+        $twodata = $this->diagnose($course, $two);
+        $this->assertEmpty($this->blockers_containing($twodata, 'required attempts done'));
+        $this->assertEmpty($twodata['verdict']['blockers']);
+    }
+
+    /**
+     * S1: SCORM completion asking for "passed" warns when the package only reports "completed".
+     */
+    public function test_scorm_s1_wrong_status_and_completed_warning(): void {
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $wrong = $generator->create_and_enrol($course, 'student');
+        $passed = $generator->create_and_enrol($course, 'student');
+
+        // Bit 2 is "passed" in scorm_status_options().
+        [$scorm, $cm, $sco] = $this->create_test_scorm($course, [
+            'name' => 'Compliance SCORM',
+            'completionstatusrequired' => 2,
+        ]);
+
+        $this->record_scorm_track((int) $scorm->id, (int) $wrong->id, (int) $sco->id, 1, 'cmi.core.lesson_status', 'completed');
+        $wrongdata = $this->diagnose($course, $wrong);
+        $matches = $this->blockers_containing($wrongdata, 'asks for "passed", but the package last reported "completed"');
+        $this->assertCount(1, $matches);
+        $this->assertStringContainsString('may never send "passed"', $matches[0]);
+        $urls = array_column($wrongdata['verdict']['blockers'][0]['actions'], 'url');
+        $this->assertNotEmpty(array_filter($urls, fn(string $u): bool => str_contains($u, '/course/modedit.php')));
+
+        $this->record_scorm_track((int) $scorm->id, (int) $passed->id, (int) $sco->id, 1, 'cmi.core.lesson_status', 'passed');
+        (new \completion_info(get_course($course->id)))->update_state($cm, COMPLETION_UNKNOWN, (int) $passed->id);
+        $passeddata = $this->diagnose($course, $passed);
+        $this->assertEmpty($this->blockers_containing($passeddata, 'last reported'));
+        $this->assertEmpty($passeddata['verdict']['blockers']);
+        // A learner part-way through only needs to finish it, so the links go to the package, not its settings.
+        $unfinished = $generator->create_and_enrol($course, 'student');
+        $this->record_scorm_track(
+            (int) $scorm->id,
+            (int) $unfinished->id,
+            (int) $sco->id,
+            1,
+            'cmi.core.lesson_status',
+            'incomplete'
+        );
+        $unfinisheddata = $this->diagnose($course, $unfinished);
+        $this->assertCount(1, $this->blockers_containing($unfinisheddata, 'The learner needs to finish it'));
+        $urls = array_column($unfinisheddata['verdict']['blockers'][0]['actions'], 'url');
+        $this->assertNotEmpty(array_filter($urls, fn(string $u): bool => str_contains($u, '/mod/scorm/view.php')));
+        $this->assertEmpty(array_filter($urls, fn(string $u): bool => str_contains($u, '/course/modedit.php')));
+    }
+
+    /**
+     * S2: SCORM needing a minimum score without any score track blames the package setup, not the learner.
+     */
+    public function test_scorm_s2_requires_score_never_sent(): void {
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $noscore = $generator->create_and_enrol($course, 'student');
+        $scored = $generator->create_and_enrol($course, 'student');
+
+        [$scorm, $cm, $sco] = $this->create_test_scorm($course, [
+            'name' => 'Scored SCORM',
+            'completionscorerequired' => 80,
+        ]);
+
+        // Status recorded, but no score element ever stored.
+        $this->record_scorm_track((int) $scorm->id, (int) $noscore->id, (int) $sco->id, 1, 'cmi.core.lesson_status', 'completed');
+        $data = $this->diagnose($course, $noscore);
+        $matches = $this->blockers_containing($data, 'never sent a score');
+        $this->assertCount(1, $matches);
+        $this->assertStringContainsString('Use the completion status rule instead', $matches[0]);
+        $this->assertEmpty($this->blockers_containing($data, 'nothing was saved back'));
+
+        $this->record_scorm_track((int) $scorm->id, (int) $scored->id, (int) $sco->id, 1, 'cmi.core.score.raw', '90');
+        (new \completion_info(get_course($course->id)))->update_state($cm, COMPLETION_UNKNOWN, (int) $scored->id);
+        $scoreddata = $this->diagnose($course, $scored);
+        $this->assertEmpty($this->blockers_containing($scoreddata, 'never sent a score'));
+        $this->assertEmpty($scoreddata['verdict']['blockers']);
+
+        // Now that the package has sent a score for someone, the first learner is told to finish it instead.
+        $data = $this->diagnose($course, $noscore);
+        $this->assertEmpty($this->blockers_containing($data, 'never sent a score'));
+        $this->assertCount(1, $this->blockers_containing($data, 'no score has been saved for this learner'));
+    }
+
+    /**
+     * S3: SCORM needing a minimum score reports the learner's best score against the requirement.
+     */
+    public function test_scorm_s3_best_score_below_required(): void {
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $low = $generator->create_and_enrol($course, 'student');
+        $high = $generator->create_and_enrol($course, 'student');
+
+        [$scorm, $cm, $sco] = $this->create_test_scorm($course, [
+            'name' => 'Assessment SCORM',
+            'completionscorerequired' => 80,
+        ]);
+
+        $this->record_scorm_track((int) $scorm->id, (int) $low->id, (int) $sco->id, 1, 'cmi.core.score.raw', '45');
+        $this->record_scorm_track((int) $scorm->id, (int) $low->id, (int) $sco->id, 2, 'cmi.core.score.raw', '60');
+        $lowdata = $this->diagnose($course, $low);
+        $this->assertCount(1, $this->blockers_containing($lowdata, 'best score is 60, needs at least 80'));
+
+        $this->record_scorm_track((int) $scorm->id, (int) $high->id, (int) $sco->id, 1, 'cmi.core.score.raw', '85');
+        (new \completion_info(get_course($course->id)))->update_state($cm, COMPLETION_UNKNOWN, (int) $high->id);
+        $highdata = $this->diagnose($course, $high);
+        $this->assertEmpty($this->blockers_containing($highdata, 'best score is'));
+        $this->assertEmpty($highdata['verdict']['blockers']);
+    }
+
+    /**
+     * S4: SCORM requiring all SCOs to be done names the parts still undone.
+     */
+    public function test_scorm_s4_all_scos_required(): void {
+        global $DB;
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $partial = $generator->create_and_enrol($course, 'student');
+        $done = $generator->create_and_enrol($course, 'student');
+
+        [$scorm, $cm, $sco1] = $this->create_test_scorm($course, [
+            'name' => 'Multi-part SCORM',
+            'completionstatusallscos' => 1,
+        ]);
+        $sco2id = $DB->insert_record('scorm_scoes', [
+            'scorm' => $scorm->id,
+            'manifest' => $sco1->manifest,
+            'organization' => $sco1->organization,
+            'parent' => $sco1->parent,
+            'identifier' => 'sco_2',
+            'launch' => 'part2.html',
+            'scormtype' => 'sco',
+            'title' => 'Module Two',
+            'sortorder' => (int) $sco1->sortorder + 1,
+        ]);
+
+        $this->record_scorm_track((int) $scorm->id, (int) $partial->id, (int) $sco1->id, 1, 'cmi.core.lesson_status', 'completed');
+        $partialdata = $this->diagnose($course, $partial);
+        $matches = $this->blockers_containing($partialdata, '1 of 2 parts done');
+        $this->assertCount(1, $matches);
+        $this->assertStringContainsString('Module Two', $matches[0]);
+
+        $this->record_scorm_track((int) $scorm->id, (int) $done->id, (int) $sco1->id, 1, 'cmi.core.lesson_status', 'completed');
+        $this->record_scorm_track((int) $scorm->id, (int) $done->id, (int) $sco2id, 1, 'cmi.core.lesson_status', 'completed');
+        (new \completion_info(get_course($course->id)))->update_state($cm, COMPLETION_UNKNOWN, (int) $done->id);
+        $donedata = $this->diagnose($course, $done);
+        $this->assertEmpty($this->blockers_containing($donedata, 'parts done'));
+        $this->assertEmpty($donedata['verdict']['blockers']);
+    }
+
+    /**
+     * S5: SCORM with exhausted attempts tells the teacher to delete an attempt or raise the limit.
+     */
+    public function test_scorm_s5_no_attempts_left(): void {
+        global $DB;
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $exhausted = $generator->create_and_enrol($course, 'student');
+        $hasattempt = $generator->create_and_enrol($course, 'student');
+
+        // Bit 4 is "completed" in scorm_status_options().
+        [$scorm, , $sco] = $this->create_test_scorm($course, [
+            'name' => 'Limited SCORM',
+            'maxattempt' => 2,
+            'completionstatusrequired' => 4,
+        ]);
+
+        $this->record_scorm_track(
+            (int) $scorm->id,
+            (int) $exhausted->id,
+            (int) $sco->id,
+            1,
+            'cmi.core.lesson_status',
+            'incomplete'
+        );
+        $this->record_scorm_track(
+            (int) $scorm->id,
+            (int) $exhausted->id,
+            (int) $sco->id,
+            2,
+            'cmi.core.lesson_status',
+            'failed'
+        );
+        $exhausteddata = $this->diagnose($course, $exhausted);
+        $this->assertCount(1, $this->blockers_containing($exhausteddata, 'no attempts left (2 of 2 allowed)'));
+        $urls = array_column($exhausteddata['verdict']['blockers'][0]['actions'], 'url');
+        $this->assertNotEmpty(array_filter($urls, fn(string $u): bool => str_contains($u, '/mod/scorm/report.php')));
+        $this->assertNotEmpty(array_filter($urls, fn(string $u): bool => str_contains($u, '/course/modedit.php')));
+
+        $this->record_scorm_track(
+            (int) $scorm->id,
+            (int) $hasattempt->id,
+            (int) $sco->id,
+            1,
+            'cmi.core.lesson_status',
+            'incomplete'
+        );
+        $hasattemptdata = $this->diagnose($course, $hasattempt);
+        $this->assertEmpty($this->blockers_containing($hasattemptdata, 'no attempts left'));
+
+        // The last attempt is unfinished, so Moodle lets the learner carry on with it...
+        $unfinished = $generator->create_and_enrol($course, 'student');
+        foreach ([1 => 'failed', 2 => 'incomplete'] as $attempt => $status) {
+            $this->record_scorm_track(
+                (int) $scorm->id,
+                (int) $unfinished->id,
+                (int) $sco->id,
+                $attempt,
+                'cmi.core.lesson_status',
+                $status
+            );
+        }
+        $this->assertEmpty($this->blockers_containing($this->diagnose($course, $unfinished), 'no attempts left'));
+
+        // ...unless the package is locked after the final attempt.
+        $DB->set_field('scorm', 'lastattemptlock', 1, ['id' => $scorm->id]);
+        $this->assertCount(
+            1,
+            $this->blockers_containing($this->diagnose($course, $unfinished), 'no attempts left (2 of 2 allowed)')
+        );
+    }
+
+    /**
+     * S6: Closed SCORM package reports the close date when still incomplete.
+     */
+    public function test_scorm_s6_closed(): void {
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $closeduser = $generator->create_and_enrol($course, 'student');
+        $doneuser = $generator->create_and_enrol($course, 'student');
+
+        [$scorm, $cm, $sco] = $this->create_test_scorm($course, [
+            'name' => 'Deadline SCORM',
+            'timeclose' => time() - DAYSECS,
+            'completionstatusrequired' => 4,
+        ]);
+
+        $closeddata = $this->diagnose($course, $closeduser);
+        $this->assertCount(1, $this->blockers_containing($closeddata, 'closed on'));
+
+        $this->record_scorm_track((int) $scorm->id, (int) $doneuser->id, (int) $sco->id, 1, 'cmi.core.lesson_status', 'completed');
+        (new \completion_info(get_course($course->id)))->update_state($cm, COMPLETION_UNKNOWN, (int) $doneuser->id);
+        $donedata = $this->diagnose($course, $doneuser);
+        $this->assertEmpty($this->blockers_containing($donedata, 'closed on'));
+        $this->assertEmpty($donedata['verdict']['blockers']);
+    }
+
+    /**
+     * S7: Opening a SCORM attempt without saving any status or score warns about a tracking fault.
+     */
+    public function test_scorm_s7_opened_nothing_tracked(): void {
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $faultuser = $generator->create_and_enrol($course, 'student');
+        $doneuser = $generator->create_and_enrol($course, 'student');
+
+        [$scorm, $cm, $sco] = $this->create_test_scorm($course, [
+            'name' => 'Silent SCORM',
+            'completionstatusrequired' => 4,
+        ]);
+
+        // Attempt created when opened, with zero scorm_scoes_value tracks.
+        scorm_get_attempt((int) $faultuser->id, (int) $scorm->id, 1, true);
+        $faultdata = $this->diagnose($course, $faultuser);
+        $this->assertCount(1, $this->blockers_containing($faultdata, 'nothing was saved back'));
+        $this->assertStringContainsString(
+            'Silent SCORM: the learner opened this package',
+            $this->blockers_containing($faultdata, 'nothing was saved back')[0]
+        );
+        $this->assertEmpty($this->blockers_containing($faultdata, 'last reported'));
+
+        $this->record_scorm_track((int) $scorm->id, (int) $doneuser->id, (int) $sco->id, 1, 'cmi.core.lesson_status', 'completed');
+        (new \completion_info(get_course($course->id)))->update_state($cm, COMPLETION_UNKNOWN, (int) $doneuser->id);
+        $donedata = $this->diagnose($course, $doneuser);
+        $this->assertEmpty($this->blockers_containing($donedata, 'nothing was saved back'));
+        $this->assertEmpty($donedata['verdict']['blockers']);
+    }
+
+    /**
+     * Create a quiz with one question as the course's activity completion criterion.
+     *
+     * @param \stdClass $course
+     * @param array $options Quiz instance overrides.
+     * @param string $qtype Question type ('numerical' or 'essay').
+     * @return array [quiz, cm, question]
+     */
+    private function create_test_quiz(\stdClass $course, array $options = [], string $qtype = 'numerical'): array {
+        $generator = $this->getDataGenerator();
+        $quizgenerator = $generator->get_plugin_generator('mod_quiz');
+        $quiz = $quizgenerator->create_instance(array_merge([
+            'course' => $course->id,
+            'grade' => 100.0,
+            'sumgrades' => 1.0,
+            'questionsperpage' => 0,
+            'completion' => COMPLETION_TRACKING_AUTOMATIC,
+        ], $options));
+
+        $questiongenerator = $generator->get_plugin_generator('core_question');
+        $cat = $questiongenerator->create_question_category();
+        $which = $qtype === 'essay' ? 'editor' : null;
+        $question = $questiongenerator->create_question($qtype, $which, ['category' => $cat->id]);
+        quiz_add_quiz_question($question->id, $quiz);
+
+        if (!empty($options['gradepass'])) {
+            $item = \grade_item::fetch([
+                'courseid' => $course->id,
+                'itemtype' => 'mod',
+                'itemmodule' => 'quiz',
+                'iteminstance' => $quiz->id,
+                'itemnumber' => 0,
+            ]);
+            $item->gradepass = $options['gradepass'];
+            $item->update();
+        }
+
+        $cm = get_fast_modinfo($course->id)->get_cm((int) $quiz->cmid);
+        $this->add_activity_criteria($course, [(int) $cm->id]);
+        return [$quiz, $cm, $question];
+    }
+
+    /**
+     * Start a quiz attempt for a learner and leave it open.
+     *
+     * @param \stdClass $quiz
+     * @param \stdClass $user
+     * @param int $attemptnumber
+     * @return \mod_quiz\quiz_attempt
+     */
+    private function start_quiz_attempt(\stdClass $quiz, \stdClass $user, int $attemptnumber = 1): \mod_quiz\quiz_attempt {
+        $quizobj = \mod_quiz\quiz_settings::create((int) $quiz->id);
+        $quba = \question_engine::make_questions_usage_by_activity('mod_quiz', $quizobj->get_context());
+        $quba->set_preferred_behaviour($quizobj->get_quiz()->preferredbehaviour);
+
+        $timenow = time();
+        $attempt = quiz_create_attempt($quizobj, $attemptnumber, false, $timenow, false, (int) $user->id);
+        quiz_start_new_attempt($quizobj, $quba, $attempt, $attemptnumber, $timenow);
+        quiz_attempt_save_started($quizobj, $quba, $attempt);
+        return \mod_quiz\quiz_attempt::create($attempt->id);
+    }
+
+    /**
+     * Start, submit responses to, and finish a quiz attempt.
+     *
+     * @param \stdClass $quiz
+     * @param \stdClass $user
+     * @param array $tosubmit Responses keyed by slot number.
+     * @param int $attemptnumber
+     * @return \mod_quiz\quiz_attempt
+     */
+    private function finish_quiz_attempt(
+        \stdClass $quiz,
+        \stdClass $user,
+        array $tosubmit,
+        int $attemptnumber = 1
+    ): \mod_quiz\quiz_attempt {
+        $attemptobj = $this->start_quiz_attempt($quiz, $user, $attemptnumber);
+        $timenow = time();
+        $attemptobj->process_submitted_actions($timenow, false, $tosubmit);
+        $attemptobj = \mod_quiz\quiz_attempt::create($attemptobj->get_attemptid());
+        if (method_exists($attemptobj, 'process_submit')) {
+            // Moodle 5.0 and later submit first and grade after.
+            $attemptobj->process_submit($timenow, false);
+            $attemptobj->process_grade_submission($timenow);
+        } else {
+            $attemptobj->process_finish($timenow, false);
+        }
+        return \mod_quiz\quiz_attempt::create($attemptobj->get_attemptid());
+    }
+
+    /**
+     * Create a SCORM activity as the course's activity completion criterion.
+     *
+     * @param \stdClass $course
+     * @param array $options SCORM instance overrides.
+     * @return array [scorm, cm, first sco]
+     */
+    private function create_test_scorm(\stdClass $course, array $options = []): array {
+        global $DB;
+        $scorm = $this->getDataGenerator()->create_module('scorm', array_merge([
+            'course' => $course->id,
+            'completion' => COMPLETION_TRACKING_AUTOMATIC,
+        ], $options));
+        $cm = get_fast_modinfo($course->id)->get_cm((int) $scorm->cmid);
+        $this->add_activity_criteria($course, [(int) $cm->id]);
+        $scos = $DB->get_records('scorm_scoes', ['scorm' => $scorm->id, 'scormtype' => 'sco'], 'sortorder, id');
+        return [$scorm, $cm, reset($scos)];
+    }
+
+    /**
+     * Write a SCORM track row into scorm_attempt and scorm_scoes_value using real scorm_element IDs.
+     *
+     * @param int $scormid
+     * @param int $userid
+     * @param int $scoid
+     * @param int $attemptnum
+     * @param string $element
+     * @param string $value
+     * @param int|null $timemodified
+     */
+    private function record_scorm_track(
+        int $scormid,
+        int $userid,
+        int $scoid,
+        int $attemptnum,
+        string $element,
+        string $value,
+        ?int $timemodified = null
+    ): void {
+        global $DB;
+        $attempt = scorm_get_attempt($userid, $scormid, $attemptnum, true);
+        $elementid = $DB->get_field('scorm_element', 'id', ['element' => $element]);
+        if (!$elementid) {
+            $elementid = scorm_get_elementid($element);
+        }
+        $DB->insert_record('scorm_scoes_value', [
+            'scoid' => $scoid,
+            'attemptid' => $attempt->id,
+            'elementid' => $elementid,
+            'value' => $value,
+            'timemodified' => $timemodified ?? (time() - HOURSECS),
+        ]);
     }
 }

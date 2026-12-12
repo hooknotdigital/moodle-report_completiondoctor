@@ -1,5 +1,23 @@
 # Changes
 
+## 0.6.0 (12 December 2026)
+
+Added:
+
+- Quizzes. The diagnosis now says when a learner can never pass because they have no attempts left (and "or all available attempts completed" is off), when the quiz closed before they finished, when an attempt was started but never submitted, when a submitted attempt is waiting for a teacher to grade some questions, and when they have done fewer attempts than completion asks for. User and group overrides are taken into account, as Moodle does.
+- An activity that waits for a quiz the learner can no longer complete now says so, and names the quiz.
+- SCORM packages. The diagnosis now says when the package reported a different status from the one completion asks for (with a warning when "passed" is asked for and the package only sends "completed"), when completion asks for a score and none has been saved (telling apart a package that never sends scores from a learner who has not finished), when the best score is below the one asked for, which parts are not done when every part is needed, when no attempts are left (only once the last attempt is finished, or the package locks after it, because until then Moodle lets the learner carry on with it), when the package has closed, and when it was opened but saved nothing back.
+- On Moodle 5.0 and later, a quiz attempt that has been submitted but not yet graded by Moodle's background task is reported as waiting to be graded, not as a reason the quiz is closed to the learner.
+- The course scan groups learners by each of these causes. Its headings name the activity, never a learner's grade, score or date.
+
+Changed:
+
+- The course scan's tables now split their columns the same way in every group, with each email address on its own line under the name. On phones each learner's row is stacked, name first and the blocker underneath, instead of squeezing two columns into the width of the screen.
+
+Tests:
+
+- Unit tests for each new check, with a learner it applies to and one it does not, and a browser test for a quiz with no attempts left.
+
 ## 0.5.0 (8 December 2026)
 
 Added:

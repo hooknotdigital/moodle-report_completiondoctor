@@ -53,11 +53,47 @@ class engine {
     /** @var int Verdict order: a required activity no learner can complete as things stand. */
     protected const ORDER_NEVER = 40;
 
+    /** @var int Verdict order: quiz closed before the learner completed it. */
+    protected const ORDER_QUIZ_CLOSED = 42;
+
+    /** @var int Verdict order: quiz has no attempts left for this learner to pass. */
+    protected const ORDER_QUIZ_NO_ATTEMPTS = 43;
+
+    /** @var int Verdict order: SCORM completion requires a score, but the package never sends one. */
+    protected const ORDER_SCORM_NO_SCORE = 44;
+
+    /** @var int Verdict order: SCORM package closed before the learner completed it. */
+    protected const ORDER_SCORM_CLOSED = 45;
+
+    /** @var int Verdict order: quiz attempt waiting for manual grading. */
+    protected const ORDER_QUIZ_MANUAL_GRADING = 46;
+
+    /** @var int Verdict order: SCORM package has no attempts left for this learner. */
+    protected const ORDER_SCORM_NO_ATTEMPTS = 47;
+
     /** @var int Verdict order: a grade below the passing grade. */
     protected const ORDER_GRADE = 50;
 
+    /** @var int Verdict order: SCORM best score is below the required minimum score. */
+    protected const ORDER_SCORM_LOW_SCORE = 52;
+
+    /** @var int Verdict order: SCORM package reports a status other than the required one. */
+    protected const ORDER_SCORM_STATUS = 54;
+
     /** @var int Verdict order: an access restriction this learner does not meet yet. */
     protected const ORDER_RESTRICTED = 60;
+
+    /** @var int Verdict order: SCORM package was opened but reported no tracking data. */
+    protected const ORDER_SCORM_NO_TRACKS = 62;
+
+    /** @var int Verdict order: learner has an open quiz attempt that has not been submitted. */
+    protected const ORDER_QUIZ_OPEN_ATTEMPT = 64;
+
+    /** @var int Verdict order: learner has fewer finished quiz attempts than required. */
+    protected const ORDER_QUIZ_MIN_ATTEMPTS = 65;
+
+    /** @var int Verdict order: SCORM completion requires all parts to be done, and some are not. */
+    protected const ORDER_SCORM_ALL_SCOS = 66;
 
     /** @var int Verdict order: something the learner or a teacher still has to do. */
     protected const ORDER_NOT_DONE = 70;
@@ -603,7 +639,7 @@ class engine {
             );
         }
         foreach ($this->causes[$cm->id] ?? [] as $cause) {
-            if ($cause['order'] === self::ORDER_NEVER) {
+            if ($this->is_never_order($cause['order'])) {
                 return $cause;
             }
         }
@@ -821,6 +857,14 @@ class engine {
                 );
             }
 
+            if ($cm->completion == COMPLETION_TRACKING_AUTOMATIC && !$this->counts_as_complete($cm, $state)) {
+                if ($cm->modname === 'quiz') {
+                    $this->check_quiz($cm);
+                } else if ($cm->modname === 'scorm') {
+                    $this->check_scorm($cm);
+                }
+            }
+
             [$statelabel, $stateok] = $this->state_label($cm, $state);
             $required = in_array((int) $cm->id, $this->criteriacmids);
 
@@ -969,6 +1013,565 @@ class engine {
         }
 
         return $notes;
+    }
+
+    /**
+     * Activity-specific blockers for a quiz that is not complete yet.
+     *
+     * Uses core's quiz_settings and access_manager so user and group overrides for dates
+     * and attempt limits are respected.
+     *
+     * @param \cm_info $cm
+     */
+    protected function check_quiz(\cm_info $cm): void {
+        global $CFG;
+        require_once($CFG->dirroot . '/mod/quiz/locallib.php');
+
+        $quizobj = \mod_quiz\quiz_settings::create((int) $cm->instance, (int) $this->user->id);
+        $quiz = $quizobj->get_quiz();
+        $now = time();
+        $ignoretimelimits = has_capability('mod/quiz:ignoretimelimits', $cm->context, $this->user->id, false);
+        $accessmanager = new \mod_quiz\access_manager($quizobj, $now, $ignoretimelimits);
+
+        $finishedattempts = quiz_get_user_attempts($cm->instance, $this->user->id, 'finished', true);
+        $unfinishedattempts = quiz_get_user_attempts($cm->instance, $this->user->id, 'unfinished', true);
+
+        $cmname = $this->cm_name($cm);
+        $overrideurl = has_capability('mod/quiz:manageoverrides', $cm->context)
+            ? new moodle_url('/mod/quiz/overrides.php', ['cmid' => $cm->id, 'mode' => 'user'])
+            : null;
+        $overridelink = $this->link($overrideurl, 'linkuseroverrides', $cmname);
+
+        // Q4: Finished attempt awaiting manual grading. From Moodle 5.0 a submitted attempt is
+        // graded in the background, and waits in its own state until then.
+        $ungradedids = [];
+        $submitted = null;
+        $submittedstate = defined('\mod_quiz\quiz_attempt::SUBMITTED') ? \mod_quiz\quiz_attempt::SUBMITTED : null;
+        foreach ($finishedattempts as $attempt) {
+            if ($attempt->state === \mod_quiz\quiz_attempt::FINISHED && $attempt->sumgrades === null) {
+                $ungradedids[] = (int) $attempt->uniqueid;
+            } else if ($submittedstate !== null && $attempt->state === $submittedstate) {
+                $submitted = $attempt;
+            }
+        }
+        if ($submitted) {
+            $this->add_cause(
+                $cm,
+                self::ORDER_QUIZ_MANUAL_GRADING,
+                get_string('problemquizsubmitted', 'report_completiondoctor', (object) [
+                    'activity' => $cmname,
+                    'date' => userdate((int) $submitted->timefinish),
+                ]),
+                [],
+                null,
+                'quizsubmitted:cm:' . $cm->id,
+                get_string('scangroupquizsubmitted', 'report_completiondoctor', $cmname)
+            );
+        }
+        if ($ungradedids) {
+            $manualcount = $this->manual_grading_count($ungradedids);
+            $gradeurl = has_capability('mod/quiz:grade', $cm->context)
+                ? new moodle_url('/mod/quiz/report.php', ['id' => $cm->id, 'mode' => 'grading'])
+                : null;
+            if ($manualcount === 1) {
+                $text = get_string('problemquizmanualgradingone', 'report_completiondoctor', (object) ['activity' => $cmname]);
+            } else if ($manualcount > 1) {
+                $text = get_string('problemquizmanualgrading', 'report_completiondoctor', (object) [
+                    'activity' => $cmname,
+                    'count' => $manualcount,
+                ]);
+            } else {
+                $text = get_string(
+                    'problemquizmanualgradingfallback',
+                    'report_completiondoctor',
+                    (object) ['activity' => $cmname]
+                );
+            }
+            $this->add_cause(
+                $cm,
+                self::ORDER_QUIZ_MANUAL_GRADING,
+                $text,
+                [$this->link($gradeurl, 'linkmanualgrading', $cmname)],
+                'askgrader',
+                'quizmanualgrading:cm:' . $cm->id,
+                get_string('scangroupquizmanualgrading', 'report_completiondoctor', $cmname)
+            );
+        }
+
+        // Q3: Attempt started but never submitted (inprogress or overdue).
+        $hasopengrace = false;
+        if ($unfinishedattempts) {
+            $lastunfinished = end($unfinishedattempts);
+            $started = userdate((int) $lastunfinished->timestart);
+            $endtime = $accessmanager->get_end_time($lastunfinished);
+            $graceuntil = null;
+            if (
+                $lastunfinished->state === \mod_quiz\quiz_attempt::OVERDUE
+                && $quiz->overduehandling === 'graceperiod'
+                && $endtime !== false
+            ) {
+                $graceend = (int) $endtime + (int) $quiz->graceperiod;
+                if ($now <= $graceend) {
+                    $graceuntil = userdate($graceend);
+                    $hasopengrace = true;
+                }
+            } else if ($lastunfinished->state === \mod_quiz\quiz_attempt::IN_PROGRESS) {
+                if ($endtime === false || $now <= (int) $endtime || $ignoretimelimits) {
+                    $hasopengrace = true;
+                }
+            }
+            $text = $graceuntil !== null
+                ? get_string('problemquizopenattemptgrace', 'report_completiondoctor', (object) [
+                    'activity' => $cmname,
+                    'date' => $started,
+                    'graceend' => $graceuntil,
+                ])
+                : get_string('problemquizopenattempt', 'report_completiondoctor', (object) [
+                    'activity' => $cmname,
+                    'date' => $started,
+                ]);
+            $this->add_cause(
+                $cm,
+                self::ORDER_QUIZ_OPEN_ATTEMPT,
+                $text,
+                [$this->link($cm->url, 'linkactivity', $cmname)],
+                null,
+                'quizopenattempt:cm:' . $cm->id,
+                get_string('scangroupquizopenattempt', 'report_completiondoctor', $cmname)
+            );
+        }
+
+        // Q2: Quiz closed before the learner completed it.
+        $closed = !empty($quiz->timeclose) && $now > (int) $quiz->timeclose;
+        $minattempts = (int) ($quiz->completionminattempts ?? 0);
+        $doneattempts = count($finishedattempts);
+        $needsotherattempts = $minattempts > 0 && $doneattempts < $minattempts;
+        $waitingforonlygrade = ($ungradedids || $submitted) && !$needsotherattempts;
+        // A closed quiz can still be viewed, so only rules that need an attempt or a grade are held up.
+        $attemptpending = !empty(array_diff_key($this->todo[$cm->id] ?? [], ['completionview' => 1]));
+        if ($closed && !$hasopengrace && !$waitingforonlygrade && $attemptpending) {
+            $this->add_cause(
+                $cm,
+                self::ORDER_QUIZ_CLOSED,
+                get_string('problemquizclosed', 'report_completiondoctor', (object) [
+                    'activity' => $cmname,
+                    'date' => userdate((int) $quiz->timeclose),
+                ]),
+                [$overridelink],
+                'askeditor',
+                'quizclosed:cm:' . $cm->id,
+                get_string('scangroupquizclosed', 'report_completiondoctor', $cmname)
+            );
+        }
+
+        // Q1: Needs pass grade, exhausted completion option is off, and no attempts left.
+        $passrules = $cm->customdata['customcompletionrules']['completionpassorattemptsexhausted'] ?? [];
+        $needspass = !empty($cm->completionpassgrade) || !empty($passrules['completionpassgrade']);
+        $lastfinished = $finishedattempts ? end($finishedattempts) : false;
+        // Core's openclosedate rule marks is_finished() true on close date even with unlimited attempts,
+        // so check attempt limits directly when the quiz has also closed.
+        $noattemptsleft = $closed
+            ? (!empty($quiz->attempts) && $doneattempts >= (int) $quiz->attempts)
+            : $accessmanager->is_finished($doneattempts, $lastfinished);
+        $passtodo = isset($this->todo[$cm->id]['completionpassgrade'])
+            || isset($this->todo[$cm->id]['completionpassorattemptsexhausted']);
+        if (
+            $needspass
+            && $passtodo
+            && empty($quiz->completionattemptsexhausted)
+            && $noattemptsleft
+            && !$ungradedids
+            && !$submitted
+            && !$hasopengrace
+        ) {
+            $this->add_cause(
+                $cm,
+                self::ORDER_QUIZ_NO_ATTEMPTS,
+                get_string('problemquiznoattempts', 'report_completiondoctor', $cmname),
+                [$overridelink, $this->settings_link($cm)],
+                'askeditor',
+                'quiznoattempts:cm:' . $cm->id,
+                get_string('scangroupquiznoattempts', 'report_completiondoctor', $cmname)
+            );
+        }
+
+        // Q5: Fewer finished attempts than required.
+        if ($minattempts > 0 && $doneattempts < $minattempts) {
+            $text = $minattempts === 1
+                ? get_string('problemquizminattemptone', 'report_completiondoctor', (object) [
+                    'activity' => $cmname,
+                    'done' => $doneattempts,
+                ])
+                : get_string('problemquizminattempts', 'report_completiondoctor', (object) [
+                    'activity' => $cmname,
+                    'done' => $doneattempts,
+                    'required' => $minattempts,
+                ]);
+            $this->add_cause(
+                $cm,
+                self::ORDER_QUIZ_MIN_ATTEMPTS,
+                $text,
+                [$this->link($cm->url, 'linkactivity', $cmname)],
+                null,
+                'quizminattempts:cm:' . $cm->id,
+                get_string('scangroupquizminattempts', 'report_completiondoctor', $cmname)
+            );
+        }
+    }
+
+    /**
+     * Number of questions awaiting manual grading across the given question usage IDs.
+     *
+     * Copies core's manual grading report summary query (question_engine_data_mapper).
+     *
+     * @param int[] $usageids
+     * @return int
+     */
+    protected function manual_grading_count(array $usageids): int {
+        global $CFG;
+        if (!$usageids) {
+            return 0;
+        }
+        require_once($CFG->libdir . '/questionlib.php');
+        $dm = new \question_engine_data_mapper();
+        $summary = $dm->load_questions_usages_question_state_summary(new \qubaid_list($usageids));
+        $count = 0;
+        foreach ($summary as $item) {
+            $count += (int) $item->needsgrading;
+        }
+        return $count;
+    }
+
+    /**
+     * Activity-specific blockers for a SCORM package that is not complete yet.
+     *
+     * Evaluates tracks and SCO status using the same rules as mod_scorm's custom completion.
+     *
+     * @param \cm_info $cm
+     */
+    protected function check_scorm(\cm_info $cm): void {
+        global $CFG, $DB;
+        require_once($CFG->dirroot . '/mod/scorm/lib.php');
+        require_once($CFG->dirroot . '/mod/scorm/locallib.php');
+
+        $scorm = $DB->get_record(
+            'scorm',
+            ['id' => $cm->instance],
+            'id, timeopen, timeclose, maxattempt, lastattemptlock, version, grademethod,'
+                . ' completionstatusrequired, completionscorerequired, completionstatusallscos'
+        );
+        if (!$scorm) {
+            return;
+        }
+
+        $cmname = $this->cm_name($cm);
+        $now = time();
+        $reporturl = has_capability('mod/scorm:viewreport', $cm->context)
+            ? new moodle_url('/mod/scorm/report.php', ['id' => $cm->id])
+            : null;
+        $reportlink = $this->link($reporturl, 'linkscormreports', $cmname);
+        $settings = $this->settings_link($cm);
+
+        // S6: SCORM package closed before completion.
+        if (!empty($scorm->timeclose) && $now > (int) $scorm->timeclose) {
+            $this->add_cause(
+                $cm,
+                self::ORDER_SCORM_CLOSED,
+                get_string('problemscormclosed', 'report_completiondoctor', (object) [
+                    'activity' => $cmname,
+                    'date' => userdate((int) $scorm->timeclose),
+                ]),
+                [$settings],
+                'askeditor',
+                'scormclosed:cm:' . $cm->id,
+                get_string('scangroupscormclosed', 'report_completiondoctor', $cmname)
+            );
+        }
+
+        // S5: No attempts left. Moodle lets a learner carry on with an unfinished last attempt,
+        // unless the package is locked after the final attempt.
+        $attemptsmade = (int) scorm_get_attempt_count($this->user->id, $scorm);
+        if (
+            (int) $scorm->maxattempt > 0 && $attemptsmade >= (int) $scorm->maxattempt
+            && (!empty($scorm->lastattemptlock) || $this->scorm_attempt_finished($scorm, $attemptsmade))
+        ) {
+            $this->add_cause(
+                $cm,
+                self::ORDER_SCORM_NO_ATTEMPTS,
+                get_string('problemscormnoattempts', 'report_completiondoctor', (object) [
+                    'activity' => $cmname,
+                    'used' => $attemptsmade,
+                    'max' => (int) $scorm->maxattempt,
+                ]),
+                [$reportlink, $settings],
+                'askeditor',
+                'scormnoattempts:cm:' . $cm->id,
+                get_string('scangroupscormnoattempts', 'report_completiondoctor', $cmname)
+            );
+        }
+
+        $sql = "SELECT v.id, v.scoid, e.element, v.value, v.timemodified
+                  FROM {scorm_scoes_value} v
+                  JOIN {scorm_attempt} a ON a.id = v.attemptid
+                  JOIN {scorm_element} e ON e.id = v.elementid
+                 WHERE a.scormid = :scormid
+                   AND a.userid = :userid
+                   AND e.element IN (
+                       'cmi.core.lesson_status',
+                       'cmi.completion_status',
+                       'cmi.success_status',
+                       'cmi.core.score.raw',
+                       'cmi.score.raw'
+                   )
+                 ORDER BY v.timemodified DESC, v.id DESC";
+        $tracks = $DB->get_records_sql($sql, ['scormid' => $scorm->id, 'userid' => $this->user->id]);
+
+        $statustracks = [];
+        $scoretracks = [];
+        foreach ($tracks as $track) {
+            if (in_array($track->element, ['cmi.core.score.raw', 'cmi.score.raw'], true)) {
+                if (strlen(trim((string) $track->value)) > 0) {
+                    $scoretracks[] = $track;
+                }
+            } else if (trim((string) $track->value) !== '') {
+                $statustracks[] = $track;
+            }
+        }
+
+        // S7: Opened (attempt exists) but nothing reported back.
+        $hasattempt = $attemptsmade > 0
+            || $DB->record_exists('scorm_attempt', ['scormid' => $scorm->id, 'userid' => $this->user->id]);
+        if ($hasattempt && !$statustracks && !$scoretracks) {
+            $this->add_cause(
+                $cm,
+                self::ORDER_SCORM_NO_TRACKS,
+                get_string('problemscormnotracks', 'report_completiondoctor', (object) ['activity' => $cmname]),
+                [$reportlink, $this->link($cm->url, 'linkactivity', $cmname)],
+                null,
+                'scormnotracks:cm:' . $cm->id,
+                get_string('scangroupscormnotracks', 'report_completiondoctor', $cmname)
+            );
+        }
+
+        // S1: Required status not reached, package reported another status.
+        $statuses = array_flip(scorm_status_options());
+        if (!empty($scorm->completionstatusrequired) && $statustracks) {
+            $requiredid = (int) $scorm->completionstatusrequired;
+            $isanystatus = ($requiredid == array_sum($statuses));
+            $met = false;
+            $sawcompleted = false;
+            foreach ($statustracks as $track) {
+                if ($track->value === 'completed') {
+                    $sawcompleted = true;
+                }
+                if (
+                    array_key_exists($track->value, $statuses)
+                    && ($isanystatus || $statuses[$track->value] == $requiredid)
+                ) {
+                    $met = true;
+                    break;
+                }
+            }
+            if (!$met) {
+                $latest = reset($statustracks);
+                $passedid = $statuses['passed'] ?? 0;
+                $warncompleted = !$isanystatus && $requiredid === $passedid && $sawcompleted;
+                $this->add_cause(
+                    $cm,
+                    self::ORDER_SCORM_STATUS,
+                    get_string(
+                        $warncompleted ? 'problemscormstatuscompleted' : 'problemscormstatus',
+                        'report_completiondoctor',
+                        (object) [
+                            'activity' => $cmname,
+                            'required' => $this->scorm_required_statuses($requiredid),
+                            'reported' => (string) $latest->value,
+                            'date' => userdate((int) $latest->timemodified),
+                        ]
+                    ),
+                    // A package that only says "completed" needs a settings change; otherwise the learner has to finish it.
+                    $warncompleted ? [$settings] : [$reportlink, $this->link($cm->url, 'linkactivity', $cmname)],
+                    $warncompleted ? 'askeditor' : null,
+                    'scormstatus:cm:' . $cm->id,
+                    get_string('scangroupscormstatus', 'report_completiondoctor', $cmname)
+                );
+            }
+        }
+
+        // S2 & S3: Minimum score required.
+        if ($scorm->completionscorerequired !== null) {
+            $requiredscore = (float) $scorm->completionscorerequired;
+            $requiredformatted = $this->format_scorm_number($requiredscore);
+            if (!$scoretracks && $statustracks && $this->scorm_sends_scores((int) $scorm->id)) {
+                // Other learners have scores, so the package does send them.
+                $this->add_cause(
+                    $cm,
+                    self::ORDER_SCORM_NO_SCORE,
+                    get_string('problemscormnoscoreyet', 'report_completiondoctor', (object) [
+                        'activity' => $cmname,
+                        'required' => $requiredformatted,
+                    ]),
+                    [$reportlink, $this->link($cm->url, 'linkactivity', $cmname)],
+                    null,
+                    'scormnoscoreyet:cm:' . $cm->id,
+                    get_string('scangroupscormnoscoreyet', 'report_completiondoctor', $cmname)
+                );
+            } else if (!$scoretracks && $statustracks) {
+                $this->add_cause(
+                    $cm,
+                    self::ORDER_SCORM_NO_SCORE,
+                    get_string('problemscormnoscore', 'report_completiondoctor', (object) [
+                        'activity' => $cmname,
+                        'required' => $requiredformatted,
+                    ]),
+                    [$settings],
+                    'askeditor',
+                    'scormnoscore:cm:' . $cm->id,
+                    get_string('scangroupscormnoscore', 'report_completiondoctor', $cmname)
+                );
+            } else if ($scoretracks) {
+                $best = max(array_map(fn(\stdClass $track): float => (float) $track->value, $scoretracks));
+                if ($best < $requiredscore) {
+                    $this->add_cause(
+                        $cm,
+                        self::ORDER_SCORM_LOW_SCORE,
+                        get_string('problemscormlowscore', 'report_completiondoctor', (object) [
+                            'activity' => $cmname,
+                            'score' => $this->format_scorm_number($best),
+                            'required' => $requiredformatted,
+                        ]),
+                        [$this->link($cm->url, 'linkactivity', $cmname)],
+                        null,
+                        'scormlowscore:cm:' . $cm->id,
+                        get_string('scangroupscormlowscore', 'report_completiondoctor', $cmname)
+                    );
+                }
+            }
+        }
+
+        // S4: All SCOs must be done, and some are not.
+        if (!empty($scorm->completionstatusallscos)) {
+            $donescoids = [];
+            foreach ($statustracks as $track) {
+                if (array_key_exists($track->value, $statuses)) {
+                    $donescoids[(int) $track->scoid] = true;
+                }
+            }
+            $scos = $DB->get_records(
+                'scorm_scoes',
+                ['scorm' => $scorm->id, 'scormtype' => 'sco'],
+                'sortorder, id',
+                'id, title'
+            );
+            if ($scos) {
+                $missingnames = [];
+                foreach ($scos as $sco) {
+                    if (empty($donescoids[(int) $sco->id])) {
+                        $missingnames[] = $this->plain(format_string($sco->title, true, ['context' => $cm->context]));
+                    }
+                }
+                if ($missingnames) {
+                    $total = count($scos);
+                    $this->add_cause(
+                        $cm,
+                        self::ORDER_SCORM_ALL_SCOS,
+                        get_string('problemscormallscos', 'report_completiondoctor', (object) [
+                            'activity' => $cmname,
+                            'done' => $total - count($missingnames),
+                            'total' => $total,
+                            'missing' => $this->names($missingnames),
+                        ]),
+                        [$this->link($cm->url, 'linkactivity', $cmname)],
+                        null,
+                        'scormallscos:cm:' . $cm->id,
+                        get_string('scangroupscormallscos', 'report_completiondoctor', $cmname)
+                    );
+                }
+            }
+        }
+    }
+
+    /**
+     * Whether any learner has a score saved for a SCORM package.
+     *
+     * @param int $scormid
+     * @return bool
+     */
+    protected function scorm_sends_scores(int $scormid): bool {
+        global $DB;
+        $sql = "SELECT 1
+                  FROM {scorm_attempt} a
+                  JOIN {scorm_scoes_value} v ON v.attemptid = a.id
+                  JOIN {scorm_element} e ON e.id = v.elementid
+                 WHERE a.scormid = :scormid
+                   AND e.element IN ('cmi.core.score.raw', 'cmi.score.raw')
+                   AND v.value <> ''";
+        return $DB->record_exists_sql($sql, ['scormid' => $scormid]);
+    }
+
+    /**
+     * Whether every part of a SCORM attempt has reported a finished status, as mod_scorm's
+     * scorm_check_mode() decides it: until then the learner goes back into the same attempt.
+     *
+     * @param \stdClass $scorm SCORM record with id and version.
+     * @param int $attempt Attempt number.
+     * @return bool
+     */
+    protected function scorm_attempt_finished(\stdClass $scorm, int $attempt): bool {
+        global $DB;
+        $element = scorm_version_check($scorm->version, SCORM_13) ? 'cmi.completion_status' : 'cmi.core.lesson_status';
+        $sql = "SELECT sc.id, sub.value
+                  FROM {scorm_scoes} sc
+             LEFT JOIN (SELECT v.scoid, v.value
+                          FROM {scorm_attempt} a
+                          JOIN {scorm_scoes_value} v ON v.attemptid = a.id
+                          JOIN {scorm_element} e ON e.id = v.elementid AND e.element = :element
+                         WHERE a.userid = :userid AND a.attempt = :attempt AND a.scormid = :scormid) sub
+                       ON sub.scoid = sc.id
+                 WHERE sc.scormtype = 'sco' AND sc.scorm = :scormid2";
+        $values = $DB->get_records_sql_menu($sql, [
+            'element' => $element,
+            'userid' => $this->user->id,
+            'attempt' => $attempt,
+            'scormid' => $scorm->id,
+            'scormid2' => $scorm->id,
+        ]);
+        foreach ($values as $value) {
+            if (!in_array($value, ['completed', 'passed', 'failed'], true)) {
+                return false;
+            }
+        }
+        return (bool) $values;
+    }
+
+    /**
+     * Human-readable required SCORM completion status names for a bitmask.
+     *
+     * @param int $bitmask Value of scorm.completionstatusrequired.
+     * @return string
+     */
+    protected function scorm_required_statuses(int $bitmask): string {
+        $chosen = [];
+        foreach (scorm_status_options() as $bit => $name) {
+            if (($bitmask & $bit) === $bit) {
+                $chosen[] = $name;
+            }
+        }
+        if (count($chosen) > 1) {
+            return get_string('scormstatusboth', 'report_completiondoctor');
+        }
+        return $chosen[0] ?? '';
+    }
+
+    /**
+     * Format a SCORM score without trailing zeroes after the decimal separator.
+     *
+     * @param float $value
+     * @return string
+     */
+    protected function format_scorm_number(float $value): string {
+        $decsep = get_string('decsep', 'langconfig');
+        return rtrim(rtrim(format_float($value, 2), '0'), $decsep);
     }
 
     /**
@@ -1721,6 +2324,10 @@ class engine {
             if (!$this->completion->is_enabled($other)) {
                 return [$other, 'whynotracking'];
             }
+            // A quiz that is closed for this learner, or has no attempts left, never completes.
+            if ($this->quiz_out_of_reach($other)) {
+                return [$other, 'whynevercomplete'];
+            }
             // Complete and passed needs a passing grade to reach; without one it never comes.
             if ($expected == COMPLETION_COMPLETE_PASS && !$this->can_pass($other)) {
                 return [$other, 'whynopass'];
@@ -1738,6 +2345,9 @@ class engine {
             $item = grade_item::fetch(['id' => (int) ($node->id ?? 0), 'courseid' => $this->course->id]);
             if ($item && $item->itemtype === 'mod') {
                 $other = $this->modinfo->instances[$item->itemmodule][$item->iteminstance] ?? null;
+                if ($other && $this->quiz_out_of_reach($other)) {
+                    return [$other, 'whynevercomplete'];
+                }
                 return $other ? [$other, null] : null;
             }
         }
@@ -1762,6 +2372,38 @@ class engine {
             'itemnumber' => (int) $cm->completiongradeitemnumber,
         ]);
         return $item && $item->gradepass > 0;
+    }
+
+    /**
+     * Whether an ORDER_ constant means the activity cannot be completed as things stand.
+     *
+     * @param int $order One of the ORDER_ constants.
+     * @return bool
+     */
+    protected function is_never_order(int $order): bool {
+        return in_array($order, [
+            self::ORDER_NEVER,
+            self::ORDER_QUIZ_CLOSED,
+            self::ORDER_QUIZ_NO_ATTEMPTS,
+        ], true);
+    }
+
+    /**
+     * Whether a quiz is open to the learner but can no longer be completed by them: it has
+     * closed, or they have no attempts left to reach the passing grade (see check_quiz()).
+     *
+     * An activity that never opens at all is followed by can_ever_open() instead.
+     *
+     * @param \cm_info $cm
+     * @return bool
+     */
+    protected function quiz_out_of_reach(\cm_info $cm): bool {
+        foreach ($this->causes[$cm->id] ?? [] as $cause) {
+            if (in_array($cause['order'], [self::ORDER_QUIZ_CLOSED, self::ORDER_QUIZ_NO_ATTEMPTS], true)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

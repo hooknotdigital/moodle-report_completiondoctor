@@ -24,6 +24,8 @@ require_once($CFG->libdir . '/gradelib.php');
 require_once($CFG->dirroot . '/completion/criteria/completion_criteria_activity.php');
 require_once($CFG->dirroot . '/completion/criteria/completion_criteria_role.php');
 require_once($CFG->dirroot . '/completion/criteria/completion_criteria_self.php');
+require_once($CFG->dirroot . '/mod/quiz/lib.php');
+require_once($CFG->dirroot . '/mod/quiz/locallib.php');
 
 // The attribute comes before the docblock: moodle-cs reads @covers from a docblock directly above the
 // class when it checks against Moodle 4.5, and PHPUnit 11 (Moodle 5.x) reads the attribute.
@@ -601,5 +603,95 @@ final class scan_test extends \advanced_testcase {
             $record->$name = $value;
         }
         $DB->update_record('task_scheduled', $record);
+    }
+
+    /**
+     * Learners who have used all quiz attempts without passing (Q1) group together under one
+     * heading for the quiz, while a learner who passed is excluded from that group.
+     */
+    public function test_groups_learners_with_quiz_no_attempts_left(): void {
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $quizgenerator = $generator->get_plugin_generator('mod_quiz');
+        $quiz = $quizgenerator->create_instance([
+            'course' => $course->id,
+            'name' => 'Final Quiz',
+            'grade' => 100.0,
+            'sumgrades' => 1.0,
+            'attempts' => 1,
+            'questionsperpage' => 0,
+            'completion' => COMPLETION_TRACKING_AUTOMATIC,
+            'completionusegrade' => 1,
+            'completionpassgrade' => 1,
+            'completionattemptsexhausted' => 0,
+        ]);
+        $questiongenerator = $generator->get_plugin_generator('core_question');
+        $cat = $questiongenerator->create_question_category();
+        $question = $questiongenerator->create_question('numerical', null, ['category' => $cat->id]);
+        quiz_add_quiz_question($question->id, $quiz);
+
+        $item = \grade_item::fetch([
+            'courseid' => $course->id,
+            'itemtype' => 'mod',
+            'itemmodule' => 'quiz',
+            'iteminstance' => $quiz->id,
+            'itemnumber' => 0,
+        ]);
+        $item->gradepass = 50;
+        $item->update();
+
+        $this->set_activity_criteria($course, [(int) $quiz->cmid]);
+
+        $s1 = $generator->create_and_enrol($course, 'student', ['firstname' => 'Alice', 'lastname' => 'Alpha']);
+        $s2 = $generator->create_and_enrol($course, 'student', ['firstname' => 'Bob', 'lastname' => 'Beta']);
+        $passed = $generator->create_and_enrol($course, 'student', ['firstname' => 'Cara', 'lastname' => 'Gamma']);
+
+        $this->finish_quiz_attempt($quiz, $s1, [1 => ['answer' => '0']]);
+        $this->finish_quiz_attempt($quiz, $s2, [1 => ['answer' => '0']]);
+        $this->finish_quiz_attempt($quiz, $passed, [1 => ['answer' => '3.14']]);
+        $this->complete_activity($course, (int) $quiz->cmid, $passed);
+        (new \completion_completion(['course' => $course->id, 'userid' => $passed->id]))->mark_complete();
+
+        $data = (new scan(get_course($course->id)))->run();
+
+        $this->assertSame('', $data['empty']);
+        $this->assertCount(1, $data['groups']);
+        $this->assertSame('quiznoattempts:cm:' . $quiz->cmid, $data['groups'][0]['key']);
+        $this->assertSame(2, $data['groups'][0]['count']);
+        $this->assertSame(
+            '2 learners: ' . get_string('scangroupquiznoattempts', 'report_completiondoctor', 'Final Quiz'),
+            $data['groups'][0]['heading']
+        );
+        $names = array_column($data['groups'][0]['learners'], 'name');
+        $this->assertSame(['Alice Alpha', 'Bob Beta'], $names);
+    }
+
+    /**
+     * Start, submit responses to, and finish a quiz attempt for a learner.
+     *
+     * @param \stdClass $quiz
+     * @param \stdClass $user
+     * @param array $tosubmit Responses keyed by slot number.
+     */
+    private function finish_quiz_attempt(\stdClass $quiz, \stdClass $user, array $tosubmit): void {
+        $quizobj = \mod_quiz\quiz_settings::create((int) $quiz->id);
+        $quba = \question_engine::make_questions_usage_by_activity('mod_quiz', $quizobj->get_context());
+        $quba->set_preferred_behaviour($quizobj->get_quiz()->preferredbehaviour);
+
+        $timenow = time();
+        $attempt = quiz_create_attempt($quizobj, 1, false, $timenow, false, (int) $user->id);
+        quiz_start_new_attempt($quizobj, $quba, $attempt, 1, $timenow);
+        quiz_attempt_save_started($quizobj, $quba, $attempt);
+
+        $attemptobj = \mod_quiz\quiz_attempt::create($attempt->id);
+        $attemptobj->process_submitted_actions($timenow, false, $tosubmit);
+        $attemptobj = \mod_quiz\quiz_attempt::create($attempt->id);
+        if (method_exists($attemptobj, 'process_submit')) {
+            // Moodle 5.0 and later submit first and grade after.
+            $attemptobj->process_submit($timenow, false);
+            $attemptobj->process_grade_submission($timenow);
+        } else {
+            $attemptobj->process_finish($timenow, false);
+        }
     }
 }

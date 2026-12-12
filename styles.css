@@ -65,3 +65,47 @@
 .report-completiondoctor-scan th a {
     text-decoration: underline;
 }
+
+/* Every group's table splits its columns the same way, so the names line up from one group
+   to the next, and each email address sits on its own line under the name. */
+.report-completiondoctor-scan th .text-muted {
+    display: block;
+}
+
+@media (min-width: 576px) {
+    .report-completiondoctor-scan table {
+        table-layout: fixed;
+    }
+
+    .report-completiondoctor-scan thead th:first-child {
+        width: 32%;
+    }
+}
+
+/* On phones two columns leave too little room, so each learner's row is stacked: name and
+   email address first, the blocker underneath. The column headings are still read out. */
+@media (max-width: 575.98px) {
+    .report-completiondoctor-scan thead {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip-path: inset(50%);
+        white-space: nowrap;
+    }
+
+    .report-completiondoctor-scan tbody tr,
+    .report-completiondoctor-scan tbody th,
+    .report-completiondoctor-scan tbody td {
+        display: block;
+    }
+
+    .report-completiondoctor-scan .table tbody th {
+        border-bottom-width: 0;
+        padding-bottom: 0;
+    }
+
+    .report-completiondoctor-scan .table tbody td {
+        border-top-width: 0;
+    }
+}
