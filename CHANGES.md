@@ -1,13 +1,14 @@
 # Changes
 
-## 0.6.1 (28 December 2026)
+## 0.6.1 (29 December 2026)
 
 Fixed:
 
 - A date, a time since enrolment, a course grade or a prerequisite course that the learner has already met is no longer listed as still to do while it waits for the regular completion task.
 - A learner whose role comes from the course category, not from the course, is told why Moodle does not record completion for them.
-- A required activity whose type was switched off or uninstalled is named as the reason nobody can complete the course, also when it is the only condition. Newer versions of Moodle leave such a condition out of their own lists, so the report used to say that no criteria were set.
-- The unenrolment condition is reported as one that Moodle never records, instead of one that will be met later.
+- A required activity whose type was switched off or uninstalled is named as the reason nobody can complete the course, also when it is the only condition. Newer versions of Moodle leave such a condition out of their own lists, so the report used to say that no criteria were set. For a type that is only switched off, it first names the way that deletes nothing: a site administrator switches the type on again.
+- The unenrolment condition is reported as one that Moodle never records, instead of one that will be met later. Its name is no longer doubled ("Unenrol: Unenrol").
+- When any one condition is enough, self completion is named once in the list of choices, not as "Self: Self completion".
 - An activity where everything is done, but which is not recorded as complete, now says so, and tells apart one that somebody set to not complete by hand. It says how to put it right for one learner or for everyone, and what the second way deletes.
 - Quizzes: a teacher's grading is only named as the cause when completion depends on the grade. The attempts in the activity table are the same attempts that the rule for a minimum number of attempts counts, so abandoned ones too.
 - An activity that waits for a pass in another activity, where completion asks for a passing grade but none is set, is no longer reported as one that can never open: Moodle counts any grade as a pass there.
@@ -20,16 +21,18 @@ Added:
 
 - A hidden course is named when the learner still has something to do in it, such as an activity or a course grade to reach.
 - When the requirements are met but Moodle will not check the learner again, the report says how to make it check, and what that deletes. On versions of Moodle where saving the conditions also removes this course from the conditions of other courses, it says so when there are such courses.
-- What stops a quiz, an assignment or a SCORM package that is not a course completion condition is shown in the activity table. The last column of the table is wide enough to read this on a phone.
+- What stops a quiz, an assignment or a SCORM package that is not a course completion condition is shown in the activity table.
 - With no completion criteria set, the page says that you can still choose a learner to check their activities, when there is one you may choose.
 
 Changed:
 
 - The course scan looks up what is the same for every learner in the course once per page, not once per learner.
+- When all learners of a group in the course scan share the same cause, such as a hidden activity, it is explained once above the table, and each row has a short form of it. What differs from learner to learner, such as a grade, stays in the row.
+- On a phone held upright, the cells of the activity table are stacked under the name of the activity, so the table no longer has to be scrolled sideways. On wider screens its last column is always wide enough to read, so in a narrow window the table can still scroll sideways.
 
 Tests:
 
-- Unit tests for each of these.
+- Unit tests for each of these, except the layout on phones.
 
 ## 0.6.0 (12 December 2026)
 

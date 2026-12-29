@@ -106,7 +106,8 @@
     <h4 id="{{uniqid}}-activities">{{#str}} sectionactivities, report_completiondoctor {{/str}}</h4>
     {{^activities.hasrows}}<p>{{activities.none}}</p>{{/activities.hasrows}}
     {{#activities.hasrows}}
-    {{! Five columns do not fit a phone: the table scrolls on its own, not the page. }}
+    {{! Five columns do not fit a narrow screen: the table scrolls on its own, not the page. On phones its
+        cells are stacked (styles.css). }}
     <div class="table-responsive mb-3" tabindex="0" role="region" aria-labelledby="{{uniqid}}-activities">
     <table class="table table-sm generaltable" aria-labelledby="{{uniqid}}-activities">
         <thead>

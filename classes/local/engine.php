@@ -183,7 +183,11 @@ class engine {
     /** @var bool Whether diagnose() has run on this instance. */
     protected $diagnosed = false;
 
-    /** @var array|null Main blocker for the course scan (key, label, order, text), or null when complete. */
+    /**
+     * @var array|null Main blocker for the course scan, or null when complete: key, label, order, text,
+     *     cause (what may be the same for other learners, empty when it is about this learner's own
+     *     work) and more (what the text says after the cause).
+     */
     protected $mainblocker = null;
 
     /**
@@ -509,7 +513,8 @@ class engine {
      * completion_info::get_criteria() leaves their criteria out, but aggregate_completions()
      * still reads them from the database, so they still keep the course incomplete.
      *
-     * @return \stdClass[] Each with id (of the criterion) and title, by course module id.
+     * @return \stdClass[] Each with id (of the criterion), title and off (whether its type is only
+     *     switched off), by course module id.
      */
     protected function missing_activities(): array {
         return $this->shared('missingactivities', function (): array {
@@ -526,6 +531,14 @@ class engine {
                 $activities[(int) $cmid] = (object) [
                     'id' => (int) $record->id,
                     'title' => $this->missing_activity_title((int) $cmid, (string) $record->module),
+                    // Uninstalling a type deletes its activities; switching it off keeps them.
+                    'off' => $DB->record_exists_sql(
+                        "SELECT 1
+                           FROM {course_modules} cm
+                           JOIN {modules} m ON m.id = cm.module
+                          WHERE cm.id = :cmid AND m.visible = 0",
+                        ['cmid' => $cmid]
+                    ),
                 ];
             }
             return $activities;
@@ -740,9 +753,11 @@ class engine {
      * @return \stdClass Part with complete, choice, missing (items) and anyof (null).
      */
     protected function single_part(\stdClass $item): \stdClass {
+        // Core calls the type of self completion "Self", which only repeats its title.
+        $alone = $item->type === $item->title || $item->criteriatype == COMPLETION_CRITERIA_TYPE_SELF;
         return (object) [
             'complete' => $item->met,
-            'choice' => $this->labelled($item->type, $item->title),
+            'choice' => $alone ? $item->title : $this->labelled($item->type, $item->title),
             'missing' => [$item],
             'anyof' => null,
             'options' => [$item],
@@ -906,22 +921,34 @@ class engine {
         }
         if ($item->criteriatype == COMPLETION_CRITERIA_TYPE_UNENROL) {
             // Core has the condition on its form, but nothing in it ever records it.
-            $names = (object) ['type' => $item->type, 'title' => $item->title];
             return $this->entry(
                 $this->sentences([
-                    get_string('blockercriterion', 'report_completiondoctor', $names),
+                    $this->criterion_text($item, 'blockercriterion', 'problemnotdone'),
                     get_string('hintunenrol', 'report_completiondoctor'),
                 ]),
                 [$completionsettings],
                 'askeditor',
                 'criterion:' . $item->id,
-                get_string('scangroupcriterion', 'report_completiondoctor', $names)
+                $this->criterion_text($item, 'scangroupcriterion', 'scangroupnotdone')
             );
         }
         if (!$item->cmid) {
             return null;
         }
         $cm = $this->modinfo->cms[$item->cmid] ?? null;
+        if (!$cm && !empty($this->missing_activities()[$item->cmid]->off)) {
+            // The text says who can act. No link to the completion conditions: saving them is the last resort.
+            return $this->entry(
+                $this->sentences([
+                    get_string('problemmissingoff', 'report_completiondoctor', $item->title),
+                    ...$this->lost_in_other_courses(),
+                ]),
+                [$this->admin_link(new moodle_url('/admin/modules.php'), 'linkmanageactivities')],
+                null,
+                'missing:cm:' . $item->cmid,
+                get_string('scangroupmissingoff', 'report_completiondoctor', $item->title)
+            );
+        }
         if (!$cm) {
             return $this->entry(
                 $this->sentences([
@@ -1087,8 +1114,7 @@ class engine {
             COMPLETION_CRITERIA_TYPE_GRADE => 'hintgrade',
             COMPLETION_CRITERIA_TYPE_COURSE => 'hintcourse',
         ];
-        $names = (object) ['type' => $item->type, 'title' => $item->title];
-        $texts = [get_string('blockercriterion', 'report_completiondoctor', $names)];
+        $texts = [$this->criterion_text($item, 'blockercriterion', 'problemnotdone')];
         if (isset($hints[$item->criteriatype])) {
             $texts[] = get_string($hints[$item->criteriatype], 'report_completiondoctor');
         }
@@ -1099,8 +1125,24 @@ class engine {
             [],
             null,
             'criterion:' . $item->id,
-            get_string('scangroupcriterion', 'report_completiondoctor', $names)
+            $this->criterion_text($item, 'scangroupcriterion', 'scangroupnotdone')
         );
+    }
+
+    /**
+     * A text that names a criterion by its type and title, or once when both are the same.
+     *
+     * @param \stdClass $item From criteria_items().
+     * @param string $stringid String id of the text with type and title.
+     * @param string $aloneid String id of the text with the title alone.
+     * @return string
+     */
+    protected function criterion_text(\stdClass $item, string $stringid, string $aloneid): string {
+        if ($item->type === $item->title) {
+            return get_string($aloneid, 'report_completiondoctor', $item->title);
+        }
+        $names = (object) ['type' => $item->type, 'title' => $item->title];
+        return get_string($stringid, 'report_completiondoctor', $names);
     }
 
     /**
@@ -1151,6 +1193,10 @@ class engine {
             $texts[] = get_string('alsolocks', 'report_completiondoctor', $this->names($this->locks[$item->cmid]));
         }
         $this->add_problem($key, $order, $this->sentences($texts), $actions, $askid, $groupkey, $grouplabel);
+        // For the scan: the main cause apart from what else holds for this learner.
+        $isshared = $causes && !$this->is_own_work_order($order);
+        $this->problems[$key]['cause'] = $isshared ? $causes[0]['text'] : '';
+        $this->problems[$key]['more'] = $isshared ? $this->sentences(array_slice($texts, 1)) : '';
     }
 
     /**
@@ -3015,6 +3061,27 @@ class engine {
     }
 
     /**
+     * Whether an ORDER_ constant is about the learner's own work or result in an activity, and not
+     * about something that can be the same for many learners, such as a setting. Having no attempts
+     * left is not in the list: what to do about it is the same for all of them.
+     *
+     * @param int $order One of the ORDER_ constants.
+     * @return bool
+     */
+    protected function is_own_work_order(int $order): bool {
+        return in_array($order, [
+            self::ORDER_GRADE,
+            self::ORDER_SCORM_LOW_SCORE,
+            self::ORDER_SCORM_STATUS,
+            self::ORDER_SCORM_NO_TRACKS,
+            self::ORDER_QUIZ_OPEN_ATTEMPT,
+            self::ORDER_QUIZ_MIN_ATTEMPTS,
+            self::ORDER_SCORM_ALL_SCOS,
+            self::ORDER_NOT_DONE,
+        ], true);
+    }
+
+    /**
      * Whether a quiz is open to the learner but can no longer be completed by them: it has
      * closed, or they have no attempts left to reach the passing grade (see check_quiz()).
      *
@@ -3178,6 +3245,8 @@ class engine {
                 'label' => $problems[0]['grouplabel'],
                 'order' => $problems[0]['order'],
                 'text' => $problems[0]['text'],
+                'cause' => $problems[0]['cause'],
+                'more' => $problems[0]['more'],
             ];
         } else if (
             !$this->pending && !$DB->record_exists_select(
@@ -3207,6 +3276,8 @@ class engine {
                 'label' => $label,
                 'order' => self::ORDER_LOCKED + 10,
                 'text' => $message,
+                'cause' => $message,
+                'more' => '',
             ];
         } else if ($this->taskproblems) {
             $message = get_string('verdictwaitingfortasks', 'report_completiondoctor');
@@ -3217,6 +3288,8 @@ class engine {
                 'label' => $this->taskproblems[0]['grouplabel'],
                 'order' => self::ORDER_LOCKED + 20,
                 'text' => $this->taskproblems[0]['text'],
+                'cause' => $this->taskproblems[0]['text'],
+                'more' => '',
             ];
         } else {
             $message = get_string('verdictcompletebutmarked', 'report_completiondoctor');
@@ -3225,6 +3298,8 @@ class engine {
                 'label' => get_string('scangrouppendingtask', 'report_completiondoctor'),
                 'order' => self::ORDER_LOCKED + 30,
                 'text' => $message,
+                'cause' => $message,
+                'more' => '',
             ];
         }
 
@@ -3264,13 +3339,19 @@ class engine {
         if (isset($this->problems[$key])) {
             return;
         }
-        $this->problems[$key] = $this->entry(
+        $entry = $this->entry(
             $text,
             $actions,
             $askid,
             $groupkey,
             $grouplabel
-        ) + ['order' => $order, 'sequence' => count($this->problems)];
+        );
+        $this->problems[$key] = $entry + [
+            'order' => $order,
+            'sequence' => count($this->problems),
+            'cause' => $entry['text'],
+            'more' => '',
+        ];
     }
 
     /**

@@ -28,7 +28,8 @@
     * ispaged - True when results span multiple pages
     * pagingbar - Rendered HTML paging bar when ispaged is true
     * hasgroups - True when at least one blocker group is present
-    * groups - [{index, heading, count, learners: [{id, name, identity, url, blocker}]}]
+    * groups - [{index, heading, count, cause, learners: [{id, name, identity, url, blocker, short}]}]
+      cause holds what the learners of the group share, or ''. When it is set, a row shows short, not blocker.
 
     Example context (json):
     {
@@ -43,15 +44,41 @@
         "groups": [
             {
                 "index": 0,
+                "heading": "2 learners: Quiz 1 is hidden from learners",
+                "count": 2,
+                "cause": "For each of these learners: Quiz 1 is a course completion condition, but it is hidden from learners, so no learner can complete it. Show it, or remove it from the course completion conditions.",
+                "learners": [
+                    {
+                        "id": 40,
+                        "name": "Ann Student",
+                        "identity": "ann@example.com",
+                        "url": "https://example.com/report/completiondoctor/index.php?courseid=2&userid=40",
+                        "blocker": "Quiz 1 is a course completion condition, but it is hidden from learners, so no learner can complete it. Show it, or remove it from the course completion conditions.",
+                        "short": "Quiz 1 is hidden from learners"
+                    },
+                    {
+                        "id": 41,
+                        "name": "Ben Student",
+                        "identity": "ben@example.com",
+                        "url": "https://example.com/report/completiondoctor/index.php?courseid=2&userid=41",
+                        "blocker": "Quiz 1 is a course completion condition, but it is hidden from learners, so no learner can complete it. Show it, or remove it from the course completion conditions.",
+                        "short": "Quiz 1 is hidden from learners"
+                    }
+                ]
+            },
+            {
+                "index": 1,
                 "heading": "1 learner: grade below the passing grade in Quiz 2",
                 "count": 1,
+                "cause": "",
                 "learners": [
                     {
                         "id": 42,
                         "name": "Sam Student",
                         "identity": "sam@example.com",
                         "url": "https://example.com/report/completiondoctor/index.php?courseid=2&userid=42",
-                        "blocker": "Quiz 2: grade 40.00 out of 100.00, below the passing grade of 50.00."
+                        "blocker": "Quiz 2: grade 40.00 out of 100.00, below the passing grade of 50.00.",
+                        "short": ""
                     }
                 ]
             }
@@ -73,6 +100,7 @@
 
     {{#groups}}
     <h4 id="{{uniqid}}-group-{{index}}">{{heading}}</h4>
+    {{#cause}}<p>{{.}}</p>{{/cause}}
     <table class="table table-sm generaltable mb-4" aria-labelledby="{{uniqid}}-group-{{index}}">
         <thead>
             <tr>
@@ -84,7 +112,7 @@
         {{#learners}}
             <tr>
                 <th scope="row"><a href="{{url}}">{{name}}</a>{{#identity}} <span class="text-muted small">({{.}})</span>{{/identity}}</th>
-                <td>{{blocker}}</td>
+                <td>{{#short}}{{.}}{{/short}}{{^short}}{{blocker}}{{/short}}</td>
             </tr>
         {{/learners}}
         </tbody>

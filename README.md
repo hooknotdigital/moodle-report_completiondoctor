@@ -10,7 +10,7 @@ Pick a course and a learner, or open the report from the learner's course profil
 4. **Hidden and restricted activities.** Activities and sections hidden from the learner, by a teacher or by an access restriction, and whether each one keeps the learner from completing the course.
 5. **Background tasks.** Whether the regular and daily completion tasks run on their own schedule, are disabled or failing, and whether cron is switched on.
 
-The verdict at the top names each thing that still blocks the learner once, with its cause, the most fundamental first, and links to the page where it is fixed when you may change it there. Nothing is changed: the report only reads.
+The verdict at the top names each thing that still blocks the learner once, with its cause, the most fundamental first, and, when a setting is the cause, links to the page where you can change it, if you may. Nothing is changed: the report only reads.
 
 For example, a learner says they finished the course, but Moodle does not agree. In the course, open Reports > Completion Doctor, type part of their name in the Learner field, pick them and press Run diagnosis. The verdict may read: "Final quiz requires a passing grade, and this learner has no attempts left, so they can never complete it." It then says what helps, and the "Manage user overrides" link beside it opens the page where you give them another attempt.
 

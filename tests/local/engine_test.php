@@ -219,6 +219,18 @@ final class engine_test extends \advanced_testcase {
     }
 
     /**
+     * Self completion is named once among the choices: its type, "Self", would only repeat it.
+     */
+    public function test_self_completion_is_named_once_among_the_choices(): void {
+        [$course, $user] = $this->course_with_activity_criteria(['Page A'], true);
+        $this->set_aggregation($course->id, null, COMPLETION_AGGREGATION_ANY);
+
+        $texts = $this->blocker_texts($this->diagnose($course, $user));
+
+        $this->assertStringContainsString('none is done yet: Self completion; ', $texts[0]);
+    }
+
+    /**
      * Overall "any" with one criterion met but not recorded yet: nothing in the criteria
      * blocks the learner, and the verdict says the task will mark it.
      */
@@ -2637,12 +2649,33 @@ final class engine_test extends \advanced_testcase {
         $data = $this->diagnose($course, $user);
         $gone = get_string('missingactivity', 'report_completiondoctor', 'gone');
         $this->assertSame([
-            get_string('problemmissing', 'report_completiondoctor', 'Old link'),
+            get_string('problemmissingoff', 'report_completiondoctor', 'Old link'),
             get_string('problemmissing', 'report_completiondoctor', $gone),
         ], $this->blocker_texts($data));
         $this->assertCount(3, $data['criteria']['rows']);
+        // Switching the type on again deletes nothing, so only that is linked. Without the type, saving the conditions is left.
         $urls = array_column($data['verdict']['blockers'][0]['actions'], 'url');
+        $this->assertSame([(new \moodle_url('/admin/modules.php'))->out(false)], $urls);
+        $urls = array_column($data['verdict']['blockers'][1]['actions'], 'url');
         $this->assertSame([(new \moodle_url('/course/completion.php', ['id' => $course->id]))->out(false)], $urls);
+
+        // A teacher cannot switch it on: the text says who can, and no link leads to the conditions.
+        $this->setUser($this->getDataGenerator()->create_and_enrol($course, 'editingteacher'));
+        $data = $this->diagnose($course, $user);
+        $this->assertSame(get_string('problemmissingoff', 'report_completiondoctor', 'Old link'), $this->blocker_texts($data)[0]);
+        $this->assertSame([], $data['verdict']['blockers'][0]['actions']);
+    }
+
+    /**
+     * For a type that is only switched off, the way that deletes nothing is named before saving the conditions.
+     */
+    public function test_switched_off_type_names_the_harmless_way_first(): void {
+        $text = get_string('problemmissingoff', 'report_completiondoctor', 'Old link');
+        $harmless = strpos($text, 'Site administration > Plugins > Activity modules');
+        $this->assertNotFalse($harmless);
+        $this->assertGreaterThan($harmless, strpos($text, 'save the course completion conditions'));
+        $this->assertGreaterThan($harmless, strpos($text, 'deletes the course completions'));
+        $this->assertStringNotContainsString('switched off', get_string('problemmissing', 'report_completiondoctor', 'Old link'));
     }
 
     /**
@@ -2660,7 +2693,7 @@ final class engine_test extends \advanced_testcase {
 
         $data = $this->diagnose($course, $user);
 
-        $this->assertSame([get_string('problemmissing', 'report_completiondoctor', 'Old link')], $this->blocker_texts($data));
+        $this->assertSame([get_string('problemmissingoff', 'report_completiondoctor', 'Old link')], $this->blocker_texts($data));
         $this->assertSame(['Old link'], array_column($data['criteria']['rows'], 'label'));
         $chain = array_column($data['chain']['rows'], 'ok', 'label');
         $this->assertTrue($chain[get_string('coursecriteriaset', 'report_completiondoctor')]);
@@ -2678,10 +2711,22 @@ final class engine_test extends \advanced_testcase {
         $texts = $this->blocker_texts($data);
         $this->assertCount(2, $texts);
         // Listed before what the learner can still do.
-        $this->assertStringContainsString('Moodle offers this condition but never records it', $texts[0]);
+        // The condition and its type have the same name, which is said once.
+        $this->assertStringStartsWith('Unenrol is not complete. Moodle offers this condition but never records it', $texts[0]);
         $urls = array_column($data['verdict']['blockers'][0]['actions'], 'url');
         $this->assertSame([(new \moodle_url('/course/completion.php', ['id' => $course->id]))->out(false)], $urls);
         $this->assertSame(get_string('problemnotdonemanual', 'report_completiondoctor', 'Reading'), $texts[1]);
+
+        $engine = new engine(get_course($course->id), $user);
+        $engine->diagnose();
+        $this->assertSame('Unenrol is not complete', $engine->main_blocker()['label']);
+
+        // Also as one of the choices when any one is enough.
+        $this->set_aggregation($course->id, null, COMPLETION_AGGREGATION_ANY);
+        $texts = $this->blocker_texts($this->diagnose($course, $user));
+        $this->assertCount(1, $texts);
+        $this->assertStringContainsString('Unenrol', $texts[0]);
+        $this->assertStringNotContainsString('Unenrol: Unenrol', $texts[0]);
     }
 
     /**

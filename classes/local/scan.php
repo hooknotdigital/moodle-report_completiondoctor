@@ -143,6 +143,7 @@ class scan {
 
         $identityfields = \core_user\fields::get_identity_fields($this->context);
         $groups = [];
+        $blockers = [];
         foreach ($result->users as $learner) {
             try {
                 $blocker = $this->diagnose_learner($learner);
@@ -182,7 +183,9 @@ class scan {
                     'userid' => $learner->id,
                 ]))->out(false),
                 'blocker' => $blocker['text'],
+                'short' => '',
             ];
+            $blockers[$key][] = $blocker;
         }
 
         $sorted = array_values($groups);
@@ -206,6 +209,14 @@ class scan {
                     'count' => $count,
                     'blocker' => $group['label'],
                 ]);
+            $group['cause'] = '';
+            $common = $this->common_cause($blockers[$group['key']]);
+            if ($common !== null) {
+                $group['cause'] = get_string('scansharedcause', 'report_completiondoctor', $common['text']);
+                foreach ($common['shorts'] as $row => $short) {
+                    $group['learners'][$row]['short'] = $short;
+                }
+            }
         }
         unset($group);
 
@@ -235,12 +246,39 @@ class scan {
      * Run engine::diagnose() for one learner and return their main blocker.
      *
      * @param \stdClass $user Learner record.
-     * @return array|null Main blocker (key, label, order, text), or null when complete.
+     * @return array|null Main blocker (key, label, order, text, cause, more), or null when complete.
      */
     protected function diagnose_learner(\stdClass $user): ?array {
         $engine = new engine($this->course, $user, $this->shared);
         $engine->diagnose();
         return $engine->main_blocker();
+    }
+
+    /**
+     * The cause that all learners of a group share, so that it is said once and not in every row.
+     *
+     * @param array[] $blockers The main blockers of the group's learners, in the order of its rows.
+     * @return array|null With text (the cause in full) and shorts (what is left to say in each row),
+     *     or null when each row has to say it itself.
+     */
+    protected function common_cause(array $blockers): ?array {
+        if (
+            count($blockers) < 2 || ($blockers[0]['cause'] ?? '') === ''
+            || count(array_unique(array_column($blockers, 'cause'))) > 1
+        ) {
+            return null;
+        }
+        if (count(array_unique(array_column($blockers, 'text'))) === 1) {
+            return ['text' => $blockers[0]['text'], 'shorts' => array_column($blockers, 'label')];
+        }
+        $shorts = [];
+        foreach ($blockers as $blocker) {
+            $shorts[] = $blocker['more'] === '' ? $blocker['label'] : get_string('withnote', 'report_completiondoctor', (object) [
+                'text' => $blocker['label'],
+                'note' => $blocker['more'],
+            ]);
+        }
+        return ['text' => $blockers[0]['cause'], 'shorts' => $shorts];
     }
 
     /**

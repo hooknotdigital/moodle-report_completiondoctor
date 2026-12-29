@@ -525,6 +525,96 @@ final class scan_test extends \advanced_testcase {
     }
 
     /**
+     * A cause that is the same for all learners of a group is said in full once, above its table.
+     */
+    public function test_cause_shared_by_a_group_is_said_once(): void {
+        global $DB, $OUTPUT;
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $generator->create_and_enrol($course, 'student');
+        $DB->insert_record('course_completion_criteria', ['course' => $course->id,
+            'criteriatype' => COMPLETION_CRITERIA_TYPE_ACTIVITY, 'module' => 'gone', 'moduleinstance' => 99999999]);
+        $gone = get_string('missingactivity', 'report_completiondoctor', 'gone');
+        $text = get_string('problemmissing', 'report_completiondoctor', $gone);
+
+        // One learner: the row says it.
+        $group = (new scan(get_course($course->id)))->run()['groups'][0];
+        $this->assertSame('', $group['cause']);
+        $this->assertSame('', $group['learners'][0]['short']);
+        $this->assertSame($text, $group['learners'][0]['blocker']);
+
+        $generator->create_and_enrol($course, 'student');
+        $generator->create_and_enrol($course, 'student');
+        $data = (new scan(get_course($course->id)))->run();
+        $this->assertCount(1, $data['groups']);
+        $this->assertSame(get_string('scansharedcause', 'report_completiondoctor', $text), $data['groups'][0]['cause']);
+        $short = get_string('scangroupmissing', 'report_completiondoctor', $gone);
+        $this->assertSame([$short, $short, $short], array_column($data['groups'][0]['learners'], 'short'));
+
+        $html = $OUTPUT->render_from_template('report_completiondoctor/scan', $data);
+        $this->assertSame(1, substr_count($html, 'Saving the course completion conditions again removes it.'));
+        $this->assertSame(3, substr_count($html, '<td>' . s($short) . '</td>'));
+    }
+
+    /**
+     * What is different for one learner stays in their row, next to the short form of the shared cause.
+     */
+    public function test_shared_cause_leaves_the_rest_in_the_row(): void {
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $assign = $generator->create_module('assign', [
+            'course' => $course->id,
+            'name' => 'Essay',
+            'visible' => 0,
+            'grade' => 100,
+            'gradepass' => 50,
+            'completion' => COMPLETION_TRACKING_AUTOMATIC,
+            'completionusegrade' => 1,
+            'completionpassgrade' => 1,
+        ]);
+        $this->set_activity_criteria($course, [$assign->cmid]);
+        $failing = $generator->create_and_enrol($course, 'student', ['lastname' => 'Adams']);
+        $generator->create_and_enrol($course, 'student', ['lastname' => 'Baker']);
+        $this->grade($course, $assign, $failing, 30);
+
+        $group = (new scan(get_course($course->id)))->run()['groups'][0];
+
+        $this->assertSame(2, $group['count']);
+        $hidden = get_string('problemhidden', 'report_completiondoctor', 'Essay');
+        $this->assertSame(get_string('scansharedcause', 'report_completiondoctor', $hidden), $group['cause']);
+        $label = get_string('scangrouphiddenactivity', 'report_completiondoctor', 'Essay');
+        $this->assertStringStartsWith($label . '. Essay: grade 30.00', $group['learners'][0]['short']);
+        $this->assertStringNotContainsString($hidden, $group['learners'][0]['short']);
+        $this->assertSame($label, $group['learners'][1]['short']);
+    }
+
+    /**
+     * A learner's own result stays in their row, also when others have the same one.
+     */
+    public function test_own_results_are_not_a_shared_cause(): void {
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $assign = $generator->create_module('assign', [
+            'course' => $course->id,
+            'name' => 'Essay',
+            'grade' => 100,
+            'gradepass' => 50,
+            'completion' => COMPLETION_TRACKING_AUTOMATIC,
+            'completionusegrade' => 1,
+            'completionpassgrade' => 1,
+        ]);
+        $this->set_activity_criteria($course, [$assign->cmid]);
+        $this->grade($course, $assign, $generator->create_and_enrol($course, 'student'), 30);
+        $this->grade($course, $assign, $generator->create_and_enrol($course, 'student'), 30);
+
+        $group = (new scan(get_course($course->id)))->run()['groups'][0];
+
+        $this->assertSame(2, $group['count']);
+        $this->assertSame('', $group['cause']);
+        $this->assertSame(['', ''], array_column($group['learners'], 'short'));
+    }
+
+    /**
      * Empty state: completion switched off for the course or for the site.
      */
     public function test_empty_state_completion_off(): void {

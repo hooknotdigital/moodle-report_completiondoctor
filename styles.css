@@ -39,12 +39,6 @@
     outline-offset: 2px;
 }
 
-/* A cause can take a few sentences. In the last column of the activity table on a phone they
-   would stand in a narrow strip more than a screen high; the table scrolls sideways instead. */
-.report-completiondoctor .table-responsive td:last-child .small {
-    min-width: 15rem;
-}
-
 /* Links inside sentences are told apart by more than their colour, in every theme. */
 .report-completiondoctor p a,
 .report-completiondoctor li a {
@@ -79,6 +73,12 @@
 }
 
 @media (min-width: 576px) {
+    /* A cause can take a few sentences. In the last column of the activity table on a narrow screen
+       they would stand in a strip more than a screen high; the table scrolls sideways instead. */
+    .report-completiondoctor .table-responsive td:last-child .small {
+        min-width: 15rem;
+    }
+
     .report-completiondoctor-scan table {
         table-layout: fixed;
     }
@@ -89,8 +89,10 @@
 }
 
 /* On phones two columns leave too little room, so each learner's row is stacked: name and
-   email address first, the blocker underneath. The column headings are still read out. */
+   email address first, the blocker underneath. The activity table's five columns are stacked
+   too, under the activity's name. The column headings are still read out. */
 @media (max-width: 575.98px) {
+    .report-completiondoctor .table-responsive thead,
     .report-completiondoctor-scan thead {
         position: absolute;
         width: 1px;
@@ -100,10 +102,28 @@
         white-space: nowrap;
     }
 
+    .report-completiondoctor .table-responsive tbody tr,
+    .report-completiondoctor .table-responsive tbody th,
+    .report-completiondoctor .table-responsive tbody td,
     .report-completiondoctor-scan tbody tr,
     .report-completiondoctor-scan tbody th,
     .report-completiondoctor-scan tbody td {
         display: block;
+    }
+
+    .report-completiondoctor .table-responsive tbody tr {
+        border-bottom: 1px solid var(--bs-border-color, #dee2e6);
+        padding-block: .5rem;
+    }
+
+    .report-completiondoctor .table-responsive .table tbody th,
+    .report-completiondoctor .table-responsive .table tbody td {
+        border-width: 0;
+        padding-block: .125rem;
+    }
+
+    .report-completiondoctor .table-responsive .table tbody td {
+        padding-inline-start: 2.25rem;
     }
 
     .report-completiondoctor-scan .table tbody th {
