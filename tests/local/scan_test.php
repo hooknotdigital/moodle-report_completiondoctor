@@ -416,6 +416,26 @@ final class scan_test extends \advanced_testcase {
     }
 
     /**
+     * A last page with one learner on it is worded for one learner.
+     */
+    public function test_page_with_one_learner_is_worded_for_one(): void {
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $page = $generator->create_module('page', ['course' => $course->id, 'completion' => COMPLETION_TRACKING_MANUAL]);
+        $this->set_activity_criteria($course, [$page->cmid]);
+        for ($i = 1; $i <= 26; $i++) {
+            $generator->create_and_enrol($course, 'student');
+        }
+
+        $data = (new scan(get_course($course->id)))->run(1);
+
+        $this->assertSame(
+            'Learner 26 of the 26 in this course who have not completed it. The counts below cover this 1 learner.',
+            $data['summary']
+        );
+    }
+
+    /**
      * Empty state: no course completion criteria set.
      */
     public function test_empty_state_no_criteria(): void {
@@ -427,8 +447,81 @@ final class scan_test extends \advanced_testcase {
 
         $this->assertSame('nocriteria', $data['empty']);
         $this->assertFalse($data['iscomplete']);
-        $this->assertSame(get_string('scanemptynocriteria', 'report_completiondoctor'), $data['emptymessage']);
+        // A learner's activities can be checked all the same.
+        $this->assertSame(
+            'No course completion criteria are set yet, so the course cannot be marked complete.'
+                . ' You can still choose a learner above to check their activities.',
+            $data['emptymessage']
+        );
         $this->assertCount(1, $data['emptyactions']);
+    }
+
+    /**
+     * With no criteria set, a viewer is told to choose a learner only when there is one to choose.
+     */
+    public function test_empty_state_no_criteria_and_no_learner_to_choose(): void {
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course([
+            'enablecompletion' => 1,
+            'groupmode' => SEPARATEGROUPS,
+            'groupmodeforce' => 1,
+        ]);
+        $teacher = $generator->create_and_enrol($course, 'teacher');
+        $course = get_course($course->id);
+        $nocriteria = get_string('scanemptynocriteria', 'report_completiondoctor');
+
+        // Nobody to check in the course yet.
+        $data = (new scan($course))->run();
+        $this->assertSame('nocriteria', $data['empty']);
+        $this->assertSame($nocriteria, $data['emptymessage']);
+
+        // A learner is there, but this teacher is in no group: they are told why they find nobody.
+        $generator->create_and_enrol($course, 'student');
+        $this->setUser($teacher);
+        $data = (new scan($course))->run();
+        $this->assertSame('nocriteria', $data['empty']);
+        $this->assertStringStartsWith($nocriteria, $data['emptymessage']);
+        $this->assertStringEndsWith(get_string('nogroupsnotice', 'report_completiondoctor'), $data['emptymessage']);
+        $this->assertStringNotContainsString('choose a learner', $data['emptymessage']);
+    }
+
+    /**
+     * A condition on an activity of a removed type is a criterion, also when it is the only one.
+     */
+    public function test_only_condition_is_an_activity_of_a_removed_type(): void {
+        global $DB;
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $learners = [$generator->create_and_enrol($course, 'student'), $generator->create_and_enrol($course, 'student')];
+        $DB->insert_record('course_completion_criteria', ['course' => $course->id,
+            'criteriatype' => COMPLETION_CRITERIA_TYPE_ACTIVITY, 'module' => 'gone', 'moduleinstance' => 99999999]);
+
+        $data = (new scan(get_course($course->id)))->run();
+
+        $this->assertSame('', $data['empty']);
+        $this->assertSame(['missing:cm:99999999'], array_column($data['groups'], 'key'));
+        $this->assertEqualsCanonicalizing(
+            array_map(fn(\stdClass $learner): int => (int) $learner->id, $learners),
+            array_column($data['groups'][0]['learners'], 'id')
+        );
+    }
+
+    /**
+     * The learners of a page share what is the same for the whole course.
+     */
+    public function test_learners_of_a_page_share_what_is_the_same_for_the_course(): void {
+        global $DB;
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $generator->create_and_enrol($course, 'student');
+        $DB->insert_record('course_completion_criteria', ['course' => $course->id,
+            'criteriatype' => COMPLETION_CRITERIA_TYPE_ACTIVITY, 'module' => 'gone', 'moduleinstance' => 99999999]);
+
+        $scan = new scan(get_course($course->id));
+        $scan->run();
+
+        $shared = (new \ReflectionProperty($scan, 'shared'))->getValue($scan);
+        $this->assertTrue(isset($shared['missingactivities']));
     }
 
     /**

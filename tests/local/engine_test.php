@@ -2181,6 +2181,20 @@ final class engine_test extends \advanced_testcase {
         $data = $this->diagnose($course, $learner);
         $this->assertCount(1, $this->blockers_containing($data, 'is waiting for Moodle to grade it'));
         $this->assertEmpty($this->blockers_containing($data, 'can never complete it'));
+
+        // Grading is not awaited when completion does not depend on the grade.
+        [$practice] = $this->create_test_quiz($course, [
+            'name' => 'Practice Quiz',
+            'attempts' => 0,
+            'completionminattempts' => 3,
+        ]);
+        $attemptobj = $this->start_quiz_attempt($practice, $learner);
+        $attemptobj->process_submitted_actions($timenow, false, [1 => ['answer' => '0']]);
+        \mod_quiz\quiz_attempt::create($attemptobj->get_attemptid())->process_submit($timenow, false);
+
+        $data = $this->diagnose($course, $learner);
+        $this->assertCount(1, $this->blockers_containing($data, 'is waiting for Moodle to grade it'));
+        $this->assertCount(1, $this->blockers_containing($data, 'of 3 required attempts done'));
     }
 
     /**
@@ -2481,6 +2495,740 @@ final class engine_test extends \advanced_testcase {
         $donedata = $this->diagnose($course, $doneuser);
         $this->assertEmpty($this->blockers_containing($donedata, 'nothing was saved back'));
         $this->assertEmpty($donedata['verdict']['blockers']);
+    }
+
+    /**
+     * A date, a grade, a time since enrolment and a prerequisite course are met before the
+     * regular completion task records them: the report says so, and names nothing left to do.
+     */
+    public function test_condition_met_before_the_task_records_it_is_not_a_problem(): void {
+        global $DB;
+        $generator = $this->getDataGenerator();
+        $first = $generator->create_course(['enablecompletion' => 1]);
+        $cases = [
+            [COMPLETION_CRITERIA_TYPE_DATE, ['timeend' => time() - DAYSECS]],
+            [COMPLETION_CRITERIA_TYPE_DURATION, ['enrolperiod' => 5 * DAYSECS]],
+            [COMPLETION_CRITERIA_TYPE_GRADE, ['gradepass' => 50]],
+            [COMPLETION_CRITERIA_TYPE_COURSE, ['courseinstance' => $first->id]],
+        ];
+        foreach ($cases as [$type, $fields]) {
+            $course = $generator->create_course(['enablecompletion' => 1]);
+            $met = $generator->create_and_enrol($course, 'student', null, 'manual', time() - 10 * DAYSECS);
+            $unmet = $generator->create_and_enrol($course, 'student', null, 'manual', time() - DAYSECS);
+            $this->add_criterion($course, $type, $fields);
+            if ($type === COMPLETION_CRITERIA_TYPE_GRADE) {
+                $total = \grade_item::fetch_course_item($course->id);
+                $total->update_final_grade($met->id, 80, 'test');
+                $total->update_final_grade($unmet->id, 20, 'test');
+            }
+            if ($type === COMPLETION_CRITERIA_TYPE_COURSE) {
+                $DB->insert_record('course_completions', ['userid' => $met->id, 'course' => $first->id,
+                    'timecompleted' => time() - HOURSECS]);
+            }
+
+            $data = $this->diagnose($course, $met);
+
+            $this->assertSame([], $this->blocker_texts($data), "Criterion type {$type}");
+            $this->assertSame(get_string('verdictcompletebutmarked', 'report_completiondoctor'), $data['verdict']['message']);
+            $this->assertStringContainsString(
+                get_string('pendingtaskcondition', 'report_completiondoctor'),
+                $data['criteria']['rows'][0]['detail']
+            );
+            if ($type !== COMPLETION_CRITERIA_TYPE_DATE) {
+                $this->assertCount(1, $this->blocker_texts($this->diagnose($course, $unmet)), "Criterion type {$type}");
+            }
+        }
+    }
+
+    /**
+     * Moodle records a met condition only for people with a role in the course itself.
+     */
+    public function test_role_outside_the_course_is_named_when_conditions_are_met(): void {
+        global $DB;
+        [$course, , $cms] = $this->course_with_activity_criteria(['Reading']);
+        $learner = $this->getDataGenerator()->create_user();
+        $studentrole = $DB->get_field('role', 'id', ['shortname' => 'student'], MUST_EXIST);
+        $instance = $DB->get_record('enrol', ['courseid' => $course->id, 'enrol' => 'manual'], '*', MUST_EXIST);
+        enrol_get_plugin('manual')->enrol_user($instance, $learner->id);
+        role_assign($studentrole, $learner->id, \context_coursecat::instance($course->category)->id);
+
+        // Still to do: the role is not what holds it up yet.
+        $data = $this->diagnose($course, $learner);
+        $this->assertSame([get_string('problemnotdonemanual', 'report_completiondoctor', 'Reading')], $this->blocker_texts($data));
+
+        $this->record_activity_only($cms['Reading'], $learner);
+        $data = $this->diagnose($course, $learner);
+        $this->assertSame([get_string('problemnorole', 'report_completiondoctor')], $this->blocker_texts($data));
+        $urls = array_column($data['verdict']['blockers'][0]['actions'], 'url');
+        $this->assertSame([(new \moodle_url('/user/index.php', ['id' => $course->id]))->out(false)], $urls);
+
+        role_assign($studentrole, $learner->id, \context_course::instance($course->id)->id);
+        $data = $this->diagnose($course, $learner);
+        $this->assertSame([], $this->blocker_texts($data));
+        $this->assertSame(get_string('verdictcompletebutmarked', 'report_completiondoctor'), $data['verdict']['message']);
+    }
+
+    /**
+     * Time since enrolment is the one condition that Moodle records without a role in the course too.
+     */
+    public function test_time_since_enrolment_needs_no_role_in_the_course(): void {
+        global $DB;
+        $course = $this->getDataGenerator()->create_course(['enablecompletion' => 1]);
+        $learner = $this->getDataGenerator()->create_user();
+        $studentrole = $DB->get_field('role', 'id', ['shortname' => 'student'], MUST_EXIST);
+        role_assign($studentrole, $learner->id, \context_coursecat::instance($course->category)->id);
+        $instance = $DB->get_record('enrol', ['courseid' => $course->id, 'enrol' => 'manual'], '*', MUST_EXIST);
+        enrol_get_plugin('manual')->enrol_user($instance, $learner->id, null, time() - 10 * DAYSECS);
+        $this->add_criterion($course, COMPLETION_CRITERIA_TYPE_DURATION, ['enrolperiod' => 5 * DAYSECS]);
+
+        $data = $this->diagnose($course, $learner);
+        $this->assertSame([], $this->blocker_texts($data));
+        $this->assertSame(get_string('verdictcompletebutmarked', 'report_completiondoctor'), $data['verdict']['message']);
+
+        // Moodle's own code for this condition does record it.
+        (new \completion_criteria_duration())->cron();
+        $this->assertTrue($DB->record_exists('course_completion_crit_compl', ['course' => $course->id, 'userid' => $learner->id]));
+    }
+
+    /**
+     * What is the same for every learner in the course is looked up once, and used for the next learner.
+     */
+    public function test_answers_for_the_whole_course_are_looked_up_once(): void {
+        [$course, $one] = $this->course_with_activity_criteria(['Reading']);
+        $two = $this->getDataGenerator()->create_and_enrol($course, 'student');
+        $this->add_criterion($course, COMPLETION_CRITERIA_TYPE_ACTIVITY, ['module' => 'gone', 'moduleinstance' => 99999999]);
+        $course = get_course($course->id);
+        $gone = get_string('missingactivity', 'report_completiondoctor', 'gone');
+        $text = get_string('problemmissing', 'report_completiondoctor', $gone);
+
+        $shared = new \ArrayObject();
+        $data = (new engine($course, $one, $shared))->diagnose();
+        $this->assertCount(1, $this->blockers_containing($data, $text));
+        $this->assertTrue(isset($shared['missingactivities']));
+
+        // Another answer in its place shows that it is not looked up again for the second learner.
+        $shared['missingactivities'] = [];
+        $data = (new engine($course, $two, $shared))->diagnose();
+        $this->assertSame([], $this->blockers_containing($data, $text));
+        $data = (new engine($course, $two))->diagnose();
+        $this->assertCount(1, $this->blockers_containing($data, $text));
+    }
+
+    /**
+     * A required activity whose type was switched off or uninstalled still keeps the course incomplete.
+     */
+    public function test_required_activity_of_a_removed_type_is_named(): void {
+        global $DB;
+        [$course, $user, $cms] = $this->course_with_activity_criteria(['Reading']);
+        $url = $this->getDataGenerator()->create_module('url', ['course' => $course->id, 'name' => 'Old link',
+            'completion' => COMPLETION_TRACKING_MANUAL]);
+        $this->add_activity_criteria($course, [(int) $url->cmid]);
+        $this->complete_activity($course, $cms['Reading'], $user);
+        $this->assertSame(
+            [get_string('problemnotdonemanual', 'report_completiondoctor', 'Old link')],
+            $this->blocker_texts($this->diagnose($course, $user))
+        );
+
+        $DB->set_field('modules', 'visible', 0, ['name' => 'url']);
+        // The criterion of an activity whose type was uninstalled: its course module is gone.
+        $this->add_criterion($course, COMPLETION_CRITERIA_TYPE_ACTIVITY, ['module' => 'gone', 'moduleinstance' => 99999999]);
+        rebuild_course_cache($course->id, true);
+
+        $data = $this->diagnose($course, $user);
+        $gone = get_string('missingactivity', 'report_completiondoctor', 'gone');
+        $this->assertSame([
+            get_string('problemmissing', 'report_completiondoctor', 'Old link'),
+            get_string('problemmissing', 'report_completiondoctor', $gone),
+        ], $this->blocker_texts($data));
+        $this->assertCount(3, $data['criteria']['rows']);
+        $urls = array_column($data['verdict']['blockers'][0]['actions'], 'url');
+        $this->assertSame([(new \moodle_url('/course/completion.php', ['id' => $course->id]))->out(false)], $urls);
+    }
+
+    /**
+     * When the only condition is on an activity of a removed type, that is said, not that no criteria are set.
+     */
+    public function test_only_condition_on_a_removed_type_is_named(): void {
+        global $DB;
+        $course = $this->getDataGenerator()->create_course(['enablecompletion' => 1]);
+        $user = $this->getDataGenerator()->create_and_enrol($course, 'student');
+        $url = $this->getDataGenerator()->create_module('url', ['course' => $course->id, 'name' => 'Old link',
+            'completion' => COMPLETION_TRACKING_MANUAL]);
+        $this->add_activity_criteria($course, [(int) $url->cmid]);
+        $DB->set_field('modules', 'visible', 0, ['name' => 'url']);
+        rebuild_course_cache($course->id, true);
+
+        $data = $this->diagnose($course, $user);
+
+        $this->assertSame([get_string('problemmissing', 'report_completiondoctor', 'Old link')], $this->blocker_texts($data));
+        $this->assertSame(['Old link'], array_column($data['criteria']['rows'], 'label'));
+        $chain = array_column($data['chain']['rows'], 'ok', 'label');
+        $this->assertTrue($chain[get_string('coursecriteriaset', 'report_completiondoctor')]);
+    }
+
+    /**
+     * Moodle never records the unenrolment condition, so it is not described as one that will be met.
+     */
+    public function test_unenrolment_condition_can_never_be_met(): void {
+        [$course, $user, $cms] = $this->course_with_activity_criteria(['Reading']);
+        $this->add_criterion($course, COMPLETION_CRITERIA_TYPE_UNENROL);
+
+        $data = $this->diagnose($course, $user);
+
+        $texts = $this->blocker_texts($data);
+        $this->assertCount(2, $texts);
+        // Listed before what the learner can still do.
+        $this->assertStringContainsString('Moodle offers this condition but never records it', $texts[0]);
+        $urls = array_column($data['verdict']['blockers'][0]['actions'], 'url');
+        $this->assertSame([(new \moodle_url('/course/completion.php', ['id' => $course->id]))->out(false)], $urls);
+        $this->assertSame(get_string('problemnotdonemanual', 'report_completiondoctor', 'Reading'), $texts[1]);
+    }
+
+    /**
+     * An activity with everything done that is not recorded as complete says why, and what puts it right.
+     */
+    public function test_activity_done_but_not_recorded_as_complete(): void {
+        global $DB;
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $before = $generator->create_and_enrol($course, 'student');
+        $byhand = $generator->create_and_enrol($course, 'student');
+        $page = $generator->create_module('page', ['course' => $course->id, 'name' => 'Handbook',
+            'completion' => COMPLETION_TRACKING_AUTOMATIC, 'completionview' => 1]);
+        $this->add_activity_criteria($course, [(int) $page->cmid]);
+        foreach ([$before, $byhand] as $user) {
+            $DB->insert_record('course_modules_viewed', ['coursemoduleid' => $page->cmid, 'userid' => $user->id,
+                'timecreated' => time()]);
+        }
+        $DB->insert_record('course_modules_completion', ['coursemoduleid' => $page->cmid, 'userid' => $byhand->id,
+            'completionstate' => COMPLETION_INCOMPLETE, 'overrideby' => get_admin()->id, 'timemodified' => time()]);
+
+        $everyone = get_string('notrecordedeveryone', 'report_completiondoctor');
+        $condition = get_string('notrecordedcondition', 'report_completiondoctor');
+        $expected = [
+            [$before, get_string('problemnotrecorded', 'report_completiondoctor', 'Handbook') . " {$everyone} {$condition}"],
+            [$byhand, get_string('problemoverridden', 'report_completiondoctor', 'Handbook')],
+        ];
+        foreach ($expected as [$user, $text]) {
+            $data = $this->diagnose($course, $user);
+            $this->assertSame([$text], $this->blocker_texts($data));
+            $this->assertSame(
+                [get_string('requirementdone', 'report_completiondoctor', get_string('detail_desc:view', 'completion'))],
+                $this->activity_row($data, (int) $page->cmid)['requirements']
+            );
+            $urls = array_column($data['verdict']['blockers'][0]['actions'], 'url');
+            $this->assertContains((new \moodle_url('/report/progress/index.php', ['course' => $course->id]))->out(false), $urls);
+        }
+
+        // Saving the settings of an activity that is not a condition leaves the course completions alone.
+        $DB->delete_records('course_completion_criteria', ['course' => $course->id]);
+        $notes = $this->activity_row($this->diagnose($course, $before), (int) $page->cmid)['notes'];
+        $this->assertContains(get_string('problemnotrecorded', 'report_completiondoctor', 'Handbook') . " {$everyone}", $notes);
+    }
+
+    /**
+     * An activity set to not complete by hand shows what the learner has really done, for a grade
+     * and for a rule of the activity itself.
+     */
+    public function test_override_does_not_hide_a_grade_or_an_activity_rule_that_is_met(): void {
+        [$course, $user, $assign] = $this->course_with_graded_assignment(0, false);
+        $this->grade($course, $assign, $user, 90);
+        $this->set_not_complete_by_hand($course, (int) $assign->cmid, $user);
+        $data = $this->diagnose($course, $user);
+        $this->assertSame([get_string('problemoverridden', 'report_completiondoctor', 'Graded task')], $this->blocker_texts($data));
+        $this->assertSame(
+            [get_string('requirementdone', 'report_completiondoctor', get_string('detail_desc:receivegrade', 'completion'))],
+            $this->activity_row($data, (int) $assign->cmid)['requirements']
+        );
+
+        $course = $this->getDataGenerator()->create_course(['enablecompletion' => 1]);
+        $user = $this->getDataGenerator()->create_and_enrol($course, 'student');
+        [$quiz, $cm] = $this->create_test_quiz($course, ['name' => 'Practice', 'completionminattempts' => 1]);
+        $this->finish_quiz_attempt($quiz, $user, [1 => ['answer' => '3.14']]);
+        $this->set_not_complete_by_hand($course, (int) $cm->id, $user);
+        $data = $this->diagnose($course, $user);
+        $this->assertSame([get_string('problemoverridden', 'report_completiondoctor', 'Practice')], $this->blocker_texts($data));
+        $requirements = $this->activity_row($data, (int) $cm->id)['requirements'];
+        $this->assertCount(1, $requirements);
+        $this->assertStringStartsWith('Done: ', $requirements[0]);
+    }
+
+    /**
+     * A learner who submitted to a team assignment that waits for the others is not told to submit.
+     */
+    public function test_team_assignment_waiting_for_the_rest_of_the_group(): void {
+        global $DB;
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $submitted = $generator->create_and_enrol($course, 'student');
+        $other = $generator->create_and_enrol($course, 'student');
+        $group = $generator->create_group(['courseid' => $course->id]);
+        $generator->create_group_member(['groupid' => $group->id, 'userid' => $submitted->id]);
+        $generator->create_group_member(['groupid' => $group->id, 'userid' => $other->id]);
+        $assign = $generator->create_module('assign', ['course' => $course->id, 'name' => 'Team task',
+            'teamsubmission' => 1, 'requireallteammemberssubmit' => 1,
+            'completion' => COMPLETION_TRACKING_AUTOMATIC, 'completionsubmit' => 1]);
+        $this->add_activity_criteria($course, [(int) $assign->cmid]);
+        // What the assignment saves when one member of two has submitted.
+        foreach ([[(int) $submitted->id, 0, 'submitted'], [0, (int) $group->id, 'draft']] as [$userid, $groupid, $status]) {
+            $DB->insert_record('assign_submission', ['assignment' => $assign->id, 'userid' => $userid, 'groupid' => $groupid,
+                'status' => $status, 'latest' => 1, 'attemptnumber' => 0, 'timecreated' => time(), 'timemodified' => time()]);
+        }
+
+        $data = $this->diagnose($course, $submitted);
+        $this->assertSame([get_string('problemassignteam', 'report_completiondoctor', 'Team task')], $this->blocker_texts($data));
+        $this->assertContains(
+            get_string('assignsubmission', 'report_completiondoctor', get_string('submissionstatus_draft', 'assign')),
+            $this->activity_row($data, (int) $assign->cmid)['notes']
+        );
+
+        $data = $this->diagnose($course, $other);
+        $this->assertSame([], $this->blockers_containing($data, 'every member of the group'));
+        $this->assertCount(1, $this->blockers_containing($data, 'Still to do'));
+    }
+
+    /**
+     * With no passing grade set, any grade counts as passed, so an activity waiting for a pass is not stuck.
+     */
+    public function test_waiting_for_a_pass_without_a_passing_grade_is_a_wait(): void {
+        [$course, $user, $assign] = $this->course_with_graded_assignment(0, true);
+        $condition = json_encode(\core_availability\tree::get_root_json([
+            \availability_completion\condition::get_json((int) $assign->cmid, COMPLETION_COMPLETE_PASS),
+        ]));
+        $locked = $this->page($course, 'Certificate', $condition);
+        $this->add_activity_criteria($course, [(int) $locked->cmid]);
+
+        $data = $this->diagnose($course, $user);
+
+        $this->assertSame([], $this->blockers_containing($data, 'has no passing grade to reach'));
+        $this->assertCount(1, $this->blockers_containing($data, 'Certificate waits for Graded task.'));
+    }
+
+    /**
+     * When Moodle will not check a learner again, the report says what makes it, and what that costs.
+     */
+    public function test_verdict_that_moodle_will_not_recheck_has_a_next_step(): void {
+        global $DB;
+        [$course, $user, $cms] = $this->course_with_activity_criteria(['Page A', 'Page B']);
+        $this->complete_activity($course, $cms['Page A'], $user);
+        $DB->delete_records('course_completion_criteria', ['course' => $course->id, 'moduleinstance' => $cms['Page B']]);
+
+        $nextstep = $this->diagnose($course, $user)['verdict']['nextstep'];
+        $this->assertSame(get_string('verdictnotrecheckedfix', 'report_completiondoctor'), $nextstep['text']);
+        $this->assertSame(
+            [(new \moodle_url('/course/completion.php', ['id' => $course->id]))->out(false)],
+            array_column($nextstep['actions'], 'url')
+        );
+
+        // A teacher who cannot change the conditions is told whom to ask.
+        $this->setUser($this->getDataGenerator()->create_and_enrol($course, 'teacher'));
+        $nextstep = $this->diagnose($course, $user)['verdict']['nextstep'];
+        $this->assertStringEndsWith(get_string('askeditor', 'report_completiondoctor'), $nextstep['text']);
+        $this->assertSame([], $nextstep['actions']);
+    }
+
+    /**
+     * Where saving the conditions removes this course from the conditions of other courses, the
+     * report says so, but only when another course has such a condition.
+     */
+    public function test_what_saving_the_conditions_removes_in_other_courses_is_named(): void {
+        global $CFG, $DB;
+        [$course, $user, $cms] = $this->course_with_activity_criteria(['Page A', 'Page B']);
+        $this->complete_activity($course, $cms['Page A'], $user);
+        $DB->delete_records('course_completion_criteria', ['course' => $course->id, 'moduleinstance' => $cms['Page B']]);
+        $loss = get_string('savingclearsprerequisites', 'report_completiondoctor');
+
+        $this->assertStringNotContainsString($loss, $this->diagnose_saving($course, $user, true)['verdict']['nextstep']['text']);
+
+        $next = $this->getDataGenerator()->create_course(['enablecompletion' => 1]);
+        $this->add_criterion($next, COMPLETION_CRITERIA_TYPE_COURSE, ['courseinstance' => $course->id]);
+        $text = $this->diagnose_saving($course, $user, true)['verdict']['nextstep']['text'];
+        $this->assertSame(get_string('verdictnotrecheckedfix', 'report_completiondoctor') . ' ' . $loss, $text);
+        $this->assertStringNotContainsString($loss, $this->diagnose_saving($course, $user, false)['verdict']['nextstep']['text']);
+
+        // The same for a condition on a removed activity.
+        $this->add_criterion($course, COMPLETION_CRITERIA_TYPE_ACTIVITY, ['module' => 'gone', 'moduleinstance' => 99999999]);
+        $this->assertCount(1, $this->blockers_containing($this->diagnose_saving($course, $user, true), $loss));
+        $this->assertSame([], $this->blockers_containing($this->diagnose_saving($course, $user, false), $loss));
+
+        // Moodle 4.5 removes them. Moodle 5.2 and later keep them.
+        if ($CFG->branch <= 405) {
+            $this->assertCount(1, $this->blockers_containing($this->diagnose($course, $user), $loss));
+        } else if ($CFG->branch >= 502) {
+            $this->assertSame([], $this->blockers_containing($this->diagnose($course, $user), $loss));
+        }
+    }
+
+    /**
+     * Learners can also mark a course complete outside the course page, so a missing block does not mean they cannot.
+     */
+    public function test_missing_self_completion_block_does_not_say_the_learner_cannot(): void {
+        global $DB;
+        [$course, $user] = $this->course_with_self_criterion();
+        foreach ([0, 1] as $visible) {
+            $DB->set_field('block', 'visible', $visible, ['name' => 'selfcompletion']);
+            $texts = $this->blocker_texts($this->diagnose($course, $user));
+            $this->assertCount(1, $texts);
+            $this->assertStringContainsString('the course page gives them no place to do it', $texts[0]);
+            $this->assertStringNotContainsString('cannot', $texts[0]);
+        }
+    }
+
+    /**
+     * A hidden course is named first while the learner still has something to do in it, and only then.
+     */
+    public function test_hidden_course_is_named_when_the_learner_has_work_left(): void {
+        global $DB;
+        [$course, $user, $cms] = $this->course_with_activity_criteria(['Reading']);
+        $DB->set_field('course', 'visible', 0, ['id' => $course->id]);
+        rebuild_course_cache($course->id, true);
+
+        $data = $this->diagnose($course, $user);
+        $this->assertSame([
+            get_string('problemcoursehidden', 'report_completiondoctor'),
+            get_string('problemnotdonemanual', 'report_completiondoctor', 'Reading'),
+        ], $this->blocker_texts($data));
+        $urls = array_column($data['verdict']['blockers'][0]['actions'], 'url');
+        $this->assertSame([(new \moodle_url('/course/edit.php', ['id' => $course->id]))->out(false)], $urls);
+
+        $this->record_activity_only($cms['Reading'], $user);
+        $this->assertSame([], $this->blocker_texts($this->diagnose($course, $user)));
+    }
+
+    /**
+     * A hidden course is not named when what is left is nothing the learner can do.
+     */
+    public function test_hidden_course_is_not_named_for_activities_nobody_can_do(): void {
+        global $DB;
+        [$course, $user, $cms] = $this->course_with_activity_criteria(['Reading', 'Untracked']);
+        $this->record_activity_only($cms['Reading'], $user);
+        $DB->set_field('course_modules', 'completion', COMPLETION_TRACKING_NONE, ['id' => $cms['Untracked']]);
+        $this->add_criterion($course, COMPLETION_CRITERIA_TYPE_ACTIVITY, ['module' => 'gone', 'moduleinstance' => 99999999]);
+        $DB->set_field('course', 'visible', 0, ['id' => $course->id]);
+        rebuild_course_cache($course->id, true);
+        $hidden = get_string('problemcoursehidden', 'report_completiondoctor');
+
+        $data = $this->diagnose($course, $user);
+        $this->assertCount(2, $data['verdict']['blockers']);
+        $this->assertSame([], $this->blockers_containing($data, $hidden));
+
+        // The same when any one of them would be enough, until one is something the learner can do.
+        $DB->delete_records('course_completion_criteria', ['course' => $course->id, 'moduleinstance' => $cms['Reading']]);
+        $this->set_aggregation($course->id, COMPLETION_CRITERIA_TYPE_ACTIVITY, COMPLETION_AGGREGATION_ANY);
+        $data = $this->diagnose($course, $user);
+        $this->assertCount(1, $data['verdict']['blockers']);
+        $this->assertSame([], $this->blockers_containing($data, $hidden));
+
+        $page = $this->page($course, 'Notes');
+        $this->add_activity_criteria($course, [(int) $page->cmid]);
+        $this->assertSame($hidden, $this->blocker_texts($this->diagnose($course, $user))[0]);
+    }
+
+    /**
+     * A learner who still has to raise the course grade cannot do that in a hidden course.
+     */
+    public function test_hidden_course_is_named_for_a_course_grade_to_reach(): void {
+        global $DB;
+        $course = $this->getDataGenerator()->create_course(['enablecompletion' => 1, 'visible' => 0]);
+        $user = $this->getDataGenerator()->create_and_enrol($course, 'student');
+        $this->add_criterion($course, COMPLETION_CRITERIA_TYPE_GRADE, ['gradepass' => 50]);
+        $total = \grade_item::fetch_course_item($course->id);
+        $total->update_final_grade($user->id, 20, 'test');
+
+        $texts = $this->blocker_texts($this->diagnose($course, $user));
+        $this->assertCount(2, $texts);
+        $this->assertSame(get_string('problemcoursehidden', 'report_completiondoctor'), $texts[0]);
+
+        // Reached: only the completion task is awaited.
+        $DB->set_field('grade_grades', 'finalgrade', 60, ['itemid' => $total->id, 'userid' => $user->id]);
+        $this->assertSame([], $this->blocker_texts($this->diagnose($course, $user)));
+    }
+
+    /**
+     * With a grade below the pass the learner can try again, unless another attempt still waits for its grade.
+     */
+    public function test_hidden_course_is_not_named_while_an_attempt_waits_for_its_grade(): void {
+        global $DB;
+        $course = $this->getDataGenerator()->create_course(['enablecompletion' => 1, 'visible' => 0]);
+        $user = $this->getDataGenerator()->create_and_enrol($course, 'student');
+        [$quiz] = $this->create_test_quiz($course, [
+            'name' => 'Essay quiz',
+            'attempts' => 0,
+            'gradepass' => 50,
+            'completionusegrade' => 1,
+            'completionpassgrade' => 1,
+        ], 'essay');
+        $answer = [1 => ['answer' => 'An answer', 'answerformat' => FORMAT_HTML]];
+        $attempt = $this->finish_quiz_attempt($quiz, $user, $answer);
+        $usage = \question_engine::load_questions_usage_by_activity($attempt->get_uniqueid());
+        $usage->manual_grade(1, 'Too short', 0.2, FORMAT_HTML);
+        \question_engine::save_questions_usage_by_activity($usage);
+        $DB->set_field('quiz_attempts', 'sumgrades', $usage->get_total_mark(), ['id' => $attempt->get_attemptid()]);
+        $attempt->get_quizobj()->get_grade_calculator()->recompute_final_grade((int) $user->id);
+        $hidden = get_string('problemcoursehidden', 'report_completiondoctor');
+
+        $data = $this->diagnose($course, $user);
+        $this->assertCount(1, $this->blockers_containing($data, $hidden));
+        $this->assertCount(1, $this->blockers_containing($data, 'below the passing grade'));
+
+        $this->finish_quiz_attempt($quiz, $user, $answer, 2);
+        $data = $this->diagnose($course, $user);
+        $this->assertCount(1, $this->blockers_containing($data, 'waiting for a teacher'));
+        $this->assertSame([], $this->blockers_containing($data, $hidden));
+    }
+
+    /**
+     * What stops an activity that is not a course completion condition is shown in the activity table.
+     */
+    public function test_cause_of_an_activity_that_is_not_required_is_in_its_row(): void {
+        global $DB;
+        $course = $this->getDataGenerator()->create_course(['enablecompletion' => 1]);
+        $user = $this->getDataGenerator()->create_and_enrol($course, 'student');
+        $closed = time() - DAYSECS;
+        [, $cm] = $this->create_test_quiz($course, ['name' => 'Optional quiz', 'timeclose' => $closed, 'completionusegrade' => 1]);
+        $page = $this->page($course, 'Reading');
+        $this->add_activity_criteria($course, [(int) $page->cmid]);
+        $cause = get_string('problemquizclosed', 'report_completiondoctor', (object) [
+            'activity' => 'Optional quiz',
+            'date' => userdate($closed),
+        ]);
+
+        // Required: the verdict says it, so the table does not repeat it.
+        $data = $this->diagnose($course, $user);
+        $this->assertCount(1, $this->blockers_containing($data, $cause));
+        $this->assertNotContains($cause, $this->activity_row($data, (int) $cm->id)['notes']);
+
+        $DB->delete_records('course_completion_criteria', ['course' => $course->id, 'moduleinstance' => $cm->id]);
+        $data = $this->diagnose($course, $user);
+        $this->assertSame([], $this->blockers_containing($data, $cause));
+        $this->assertContains($cause, $this->activity_row($data, (int) $cm->id)['notes']);
+    }
+
+    /**
+     * Grading is not awaited when completion does not depend on the grade.
+     */
+    public function test_ungraded_attempt_is_no_cause_without_a_grade_rule(): void {
+        $course = $this->getDataGenerator()->create_course(['enablecompletion' => 1]);
+        $user = $this->getDataGenerator()->create_and_enrol($course, 'student');
+        [$quiz] = $this->create_test_quiz($course, [
+            'name' => 'Essay practice',
+            'attempts' => 0,
+            'completionminattempts' => 2,
+        ], 'essay');
+        $this->finish_quiz_attempt($quiz, $user, [1 => ['answer' => 'An answer', 'answerformat' => FORMAT_HTML]]);
+
+        $data = $this->diagnose($course, $user);
+
+        $this->assertSame([], $this->blockers_containing($data, 'waiting for a teacher'));
+        $this->assertCount(1, $this->blockers_containing($data, '1 of 2 required attempts done'));
+    }
+
+    /**
+     * The number of attempts in the activity table is in words for none, one and more, and
+     * counts what the minimum number of attempts counts: abandoned attempts too.
+     */
+    public function test_quiz_row_counts_attempts_as_the_rule_does(): void {
+        global $DB;
+        $course = $this->getDataGenerator()->create_course(['enablecompletion' => 1]);
+        $user = $this->getDataGenerator()->create_and_enrol($course, 'student');
+        [$quiz, $cm] = $this->create_test_quiz($course, [
+            'name' => 'Practice',
+            'attempts' => 0,
+            'completionminattempts' => 3,
+        ]);
+
+        $data = $this->diagnose($course, $user);
+        $this->assertContains('No finished attempts', $this->activity_row($data, (int) $cm->id)['notes']);
+
+        $attempt = $this->finish_quiz_attempt($quiz, $user, [1 => ['answer' => '3.14']], 1);
+        $DB->set_field('quiz_attempts', 'state', \mod_quiz\quiz_attempt::ABANDONED, ['id' => $attempt->get_attemptid()]);
+        $data = $this->diagnose($course, $user);
+        $this->assertContains('1 finished attempt', $this->activity_row($data, (int) $cm->id)['notes']);
+
+        $this->finish_quiz_attempt($quiz, $user, [1 => ['answer' => '3.14']], 2);
+        $data = $this->diagnose($course, $user);
+        $this->assertContains('2 finished attempts', $this->activity_row($data, (int) $cm->id)['notes']);
+        $this->assertCount(1, $this->blockers_containing($data, '2 of 3 required attempts done'));
+    }
+
+    /**
+     * A package that reports "failed" is working: the learner has to pass, and no setting is to be changed.
+     */
+    public function test_scorm_failed_is_not_taken_for_a_package_that_only_completes(): void {
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $failed = $generator->create_and_enrol($course, 'student');
+        $completed = $generator->create_and_enrol($course, 'student');
+        [$scorm, , $sco] = $this->create_test_scorm($course, ['name' => 'Safety test', 'completionstatusrequired' => 2]);
+        $when = time() - HOURSECS;
+        // A SCORM 2004 package reports both.
+        foreach (['cmi.completion_status' => 'completed', 'cmi.success_status' => 'failed'] as $element => $value) {
+            $this->record_scorm_track((int) $scorm->id, (int) $failed->id, (int) $sco->id, 1, $element, $value, $when);
+        }
+        $this->record_scorm_track((int) $scorm->id, (int) $completed->id, (int) $sco->id, 1, 'cmi.completion_status', 'completed');
+
+        $data = $this->diagnose($course, $failed);
+        $this->assertSame([get_string('problemscormstatusfailed', 'report_completiondoctor', (object) [
+            'activity' => 'Safety test',
+            'required' => scorm_status_options()[2],
+            'date' => userdate($when),
+        ])], $this->blocker_texts($data));
+        $urls = implode(' ', array_column($data['verdict']['blockers'][0]['actions'], 'url'));
+        $this->assertStringNotContainsString('/course/modedit.php', $urls);
+
+        // The package has said "failed" to somebody, so it does not only report "completed".
+        $data = $this->diagnose($course, $completed);
+        $this->assertSame([], $this->blockers_containing($data, 'may never send'));
+        $this->assertCount(1, $this->blockers_containing($data, 'The learner needs to finish it'));
+    }
+
+    /**
+     * No score yet from a package that nobody has finished does not mean that it never sends one.
+     */
+    public function test_scorm_without_a_score_before_anybody_finished_it(): void {
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $user = $generator->create_and_enrol($course, 'student');
+        $finished = $generator->create_and_enrol($course, 'student');
+        [$scorm, , $sco] = $this->create_test_scorm($course, ['name' => 'Scored package', 'completionscorerequired' => 80]);
+        $this->record_scorm_track((int) $scorm->id, (int) $user->id, (int) $sco->id, 1, 'cmi.core.lesson_status', 'incomplete');
+
+        $this->assertSame([get_string('problemscormnoscoreunfinished', 'report_completiondoctor', (object) [
+            'activity' => 'Scored package',
+            'required' => '80',
+        ])], $this->blocker_texts($this->diagnose($course, $user)));
+
+        // Once somebody has finished it and no score came, the package is the cause.
+        $this->record_scorm_track((int) $scorm->id, (int) $finished->id, (int) $sco->id, 1, 'cmi.core.lesson_status', 'completed');
+        $this->assertCount(1, $this->blockers_containing($this->diagnose($course, $user), 'has never sent a score'));
+    }
+
+    /**
+     * One finished part of a package does not mean that anybody has finished it: the part that
+     * sends the score may come last.
+     */
+    public function test_scorm_with_one_part_finished_may_still_send_a_score(): void {
+        global $DB;
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $user = $generator->create_and_enrol($course, 'student');
+        $finished = $generator->create_and_enrol($course, 'student');
+        [$scorm, , $lesson] = $this->create_test_scorm($course, ['name' => 'Two parts', 'completionscorerequired' => 80]);
+        $test = clone $lesson;
+        unset($test->id);
+        $test->identifier = 'final_test';
+        $test->title = 'Final test';
+        $test->sortorder = (int) $lesson->sortorder + 1;
+        $test->id = $DB->insert_record('scorm_scoes', $test);
+        $unfinished = [get_string('problemscormnoscoreunfinished', 'report_completiondoctor', (object) [
+            'activity' => 'Two parts',
+            'required' => '80',
+        ])];
+
+        $status = 'cmi.core.lesson_status';
+        $this->record_scorm_track((int) $scorm->id, (int) $user->id, (int) $lesson->id, 1, $status, 'completed');
+        $this->assertSame($unfinished, $this->blocker_texts($this->diagnose($course, $user)));
+
+        // Each part in an attempt of its own is not a finished package either.
+        $this->record_scorm_track((int) $scorm->id, (int) $finished->id, (int) $lesson->id, 1, $status, 'completed');
+        $this->record_scorm_track((int) $scorm->id, (int) $finished->id, (int) $test->id, 2, $status, 'completed');
+        $this->assertSame($unfinished, $this->blocker_texts($this->diagnose($course, $user)));
+
+        $this->record_scorm_track((int) $scorm->id, (int) $finished->id, (int) $lesson->id, 2, $status, 'passed');
+        $this->assertCount(1, $this->blockers_containing($this->diagnose($course, $user), 'has never sent a score'));
+    }
+
+    /**
+     * A package that saved the learner's place works: the learner has to finish it.
+     */
+    public function test_scorm_that_saved_something_is_not_called_faulty(): void {
+        $generator = $this->getDataGenerator();
+        $course = $generator->create_course(['enablecompletion' => 1]);
+        $user = $generator->create_and_enrol($course, 'student');
+        [$scorm, , $sco] = $this->create_test_scorm($course, ['name' => 'Long package', 'completionstatusrequired' => 4]);
+
+        // Moodle itself saves when the package was opened.
+        $this->record_scorm_track((int) $scorm->id, (int) $user->id, (int) $sco->id, 1, 'x.start.time', (string) time());
+        $this->assertCount(1, $this->blockers_containing($this->diagnose($course, $user), 'nothing was saved back'));
+        // Its player adds the total time when any package closes, whatever the package did.
+        $this->record_scorm_track((int) $scorm->id, (int) $user->id, (int) $sco->id, 1, 'cmi.total_time', 'PT0H0M0S');
+        $this->record_scorm_track((int) $scorm->id, (int) $user->id, (int) $sco->id, 1, 'cmi.core.total_time', '00:00:00');
+        $this->assertCount(1, $this->blockers_containing($this->diagnose($course, $user), 'nothing was saved back'));
+
+        $this->record_scorm_track((int) $scorm->id, (int) $user->id, (int) $sco->id, 1, 'cmi.core.lesson_location', 'page 3');
+        $this->assertSame(
+            [get_string('problemscormunfinished', 'report_completiondoctor', 'Long package')],
+            $this->blocker_texts($this->diagnose($course, $user))
+        );
+    }
+
+    /**
+     * Add a course completion criterion of any type.
+     *
+     * @param \stdClass $course
+     * @param int $type One of the COMPLETION_CRITERIA_TYPE_ constants.
+     * @param array $fields The columns this type uses, by name.
+     */
+    private function add_criterion(\stdClass $course, int $type, array $fields = []): void {
+        global $DB;
+        $DB->insert_record('course_completion_criteria', ['course' => $course->id, 'criteriatype' => $type] + $fields);
+    }
+
+    /**
+     * Run the engine as on a site where saving the course completion conditions does, or does
+     * not, remove the course from the conditions of other courses.
+     *
+     * @param \stdClass $course
+     * @param \stdClass $user
+     * @param bool $clears
+     * @return array
+     */
+    private function diagnose_saving(\stdClass $course, \stdClass $user, bool $clears): array {
+        $engine = new class (get_course($course->id), $user) extends engine {
+            /** @var bool What saving_clears_prerequisites() says. */
+            public $clears = false;
+
+            /**
+             * Whether saving removes them, as the test says.
+             *
+             * @return bool
+             */
+            protected function saving_clears_prerequisites(): bool {
+                return $this->clears;
+            }
+        };
+        $engine->clears = $clears;
+        return $engine->diagnose();
+    }
+
+    /**
+     * Leave an activity set to not complete by hand, whatever the learner has done in it, with
+     * nothing recorded for the course.
+     *
+     * @param \stdClass $course
+     * @param int $cmid
+     * @param \stdClass $user
+     */
+    private function set_not_complete_by_hand(\stdClass $course, int $cmid, \stdClass $user): void {
+        global $DB;
+        $DB->delete_records('course_modules_completion', ['coursemoduleid' => $cmid, 'userid' => $user->id]);
+        $DB->delete_records('course_completion_crit_compl', ['course' => $course->id, 'userid' => $user->id]);
+        $DB->delete_records('course_completions', ['course' => $course->id, 'userid' => $user->id]);
+        $DB->insert_record('course_modules_completion', ['coursemoduleid' => $cmid, 'userid' => $user->id,
+            'completionstate' => COMPLETION_INCOMPLETE, 'overrideby' => get_admin()->id, 'timemodified' => time()]);
+        \cache::make('core', 'completion')->purge();
+        \cache::make('core', 'coursecompletion')->purge();
+    }
+
+    /**
+     * The row of one activity in the activity table.
+     *
+     * @param array $data From diagnose().
+     * @param int $cmid
+     * @return array
+     */
+    private function activity_row(array $data, int $cmid): array {
+        return array_column($data['activities']['rows'], null, 'cmid')[$cmid];
     }
 
     /**

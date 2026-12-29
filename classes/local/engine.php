@@ -50,6 +50,9 @@ class engine {
     /** @var int Verdict order: no course completion criteria. */
     protected const ORDER_NO_CRITERIA = 30;
 
+    /** @var int Verdict order: the course is hidden, and the learner still has something to do in it. */
+    protected const ORDER_COURSE_HIDDEN = 35;
+
     /** @var int Verdict order: a required activity no learner can complete as things stand. */
     protected const ORDER_NEVER = 40;
 
@@ -70,6 +73,9 @@ class engine {
 
     /** @var int Verdict order: SCORM package has no attempts left for this learner. */
     protected const ORDER_SCORM_NO_ATTEMPTS = 47;
+
+    /** @var int Verdict order: everything in the activity is done, but it is not recorded as complete. */
+    protected const ORDER_NOT_RECORDED = 48;
 
     /** @var int Verdict order: a grade below the passing grade. */
     protected const ORDER_GRADE = 50;
@@ -143,8 +149,20 @@ class engine {
     /** @var string[][] What the learner still has to do in each activity, by course module id and rule. */
     protected $todo = [];
 
-    /** @var int[] The learner's completion state of each activity, by course module id. */
-    protected $states = [];
+    /** @var \stdClass[] The learner's completion data of each activity, by course module id. */
+    protected $completiondata = [];
+
+    /** @var string[][] Causes found by the checks on each activity's own rules, by course module id. */
+    protected $rowcauses = [];
+
+    /** @var bool|null Whether the learner has a role in the course itself, once known. */
+    protected $courserole = null;
+
+    /** @var \ArrayObject Answers that are the same for every learner in the course, by name: see shared(). */
+    protected $shared;
+
+    /** @var bool Whether something the course still needs is left for the learner to do. */
+    protected $learnerwork = false;
 
     /** @var bool Whether a criterion is met but waits for the completion task to record it. */
     protected $pending = false;
@@ -173,10 +191,13 @@ class engine {
      *
      * @param \stdClass $course Course record.
      * @param \stdClass $user User record.
+     * @param \ArrayObject|null $shared Pass the same object for several learners of one course, so
+     *     that what is the same for all of them is looked up once.
      */
-    public function __construct(\stdClass $course, \stdClass $user) {
+    public function __construct(\stdClass $course, \stdClass $user, ?\ArrayObject $shared = null) {
         $this->course = $course;
         $this->user = $user;
+        $this->shared = $shared ?? new \ArrayObject();
         $this->completion = new completion_info($course);
         $this->modinfo = get_fast_modinfo($course, $user->id);
         $this->context = context_course::instance($course->id);
@@ -197,10 +218,18 @@ class engine {
         // The criteria come after the two checks above: a missing activity is reported
         // with the cause they found, such as a failing grade or a hidden activity.
         $criteria = $this->check_criteria();
+        $this->check_course_hidden();
         $cron = $this->check_cron();
         $verdict = $this->build_verdict();
         $this->diagnosed = true;
+        $verdicttext = implode("\n", array_column($verdict['blockers'], 'text'));
         foreach ($activities['rows'] as &$row) {
+            // The verdict only names activities the course still needs: the cause is shown here for the others.
+            foreach ($this->rowcauses[$row['cmid']] ?? [] as $cause) {
+                if (!str_contains($verdicttext, $cause)) {
+                    $row['notes'][] = $cause;
+                }
+            }
             if (!empty($this->locks[$row['cmid']])) {
                 $row['notes'][] = get_string('keepslocked', 'report_completiondoctor', $this->names($this->locks[$row['cmid']]));
                 $row['problem'] = !$row['ok'];
@@ -292,7 +321,8 @@ class engine {
             return ['rows' => $rows];
         }
 
-        $hascriteria = $this->completion->has_criteria();
+        // Newer versions of Moodle leave out conditions on removed activities: see missing_activities().
+        $hascriteria = $this->completion->has_criteria() || $this->missing_activities();
         $rows[] = $this->row(
             $label,
             $hascriteria,
@@ -329,7 +359,7 @@ class engine {
      * @return array
      */
     protected function check_criteria(): array {
-        $items = $this->completion->has_criteria() ? $this->criteria_items() : [];
+        $items = $this->criteria_items();
         $aggregation = [];
 
         if ($items) {
@@ -381,7 +411,8 @@ class engine {
      *
      * @return \stdClass[] Each with id, criteriatype, cmid (activity criteria only, else 0),
      *     roleid (role criteria only, else 0), met (complete, or done and only waiting for
-     *     the completion task to record it), type, title, complete and row.
+     *     the completion task to record it), unrecorded (done, but Moodle never records it for
+     *     this learner), type, title, complete and row.
      */
     protected function criteria_items(): array {
         $items = [];
@@ -390,6 +421,10 @@ class engine {
             $iscomplete = $completion->is_complete();
             $cmid = $criteria->criteriatype == COMPLETION_CRITERIA_TYPE_ACTIVITY ? (int) $criteria->moduleinstance : 0;
             $cm = $cmid ? ($this->modinfo->cms[$cmid] ?? null) : null;
+            if ($cmid && !$cm) {
+                // Only Moodle 4.5 lists these here: see missing_activity_items().
+                continue;
+            }
             $type = $this->plain($criteria->get_type_title());
             $title = $cm ? $this->cm_name($cm) : $this->criterion_title($criteria);
 
@@ -399,12 +434,25 @@ class engine {
                 $detail = $this->note($detail, get_string('completedon', 'report_completiondoctor', $date));
             }
             // Core records an activity criterion when the activity is completed, or on the next
-            // run of the regular completion task when that did not happen at once.
-            $pending = !$iscomplete && $cm && !$cm->deletioninprogress && $this->completion->is_enabled($cm)
-                && $this->counts_as_complete($cm, $this->state($cm));
+            // run of the regular completion task when that did not happen at once. It records a
+            // date, a duration, a grade and a prerequisite course only in that task.
+            if ($cm) {
+                $done = !$iscomplete && !$cm->deletioninprogress && $this->completion->is_enabled($cm)
+                    && $this->counts_as_complete($cm, $this->state($cm));
+            } else {
+                $done = !$iscomplete && $this->tracking && $this->criterion_done($criteria);
+            }
+            // All of them but the duration are recorded only for people with a role in the course itself.
+            $unrecorded = $done && $criteria->criteriatype != COMPLETION_CRITERIA_TYPE_DURATION && !$this->has_course_role();
+            $pending = $done && !$unrecorded;
             if ($pending) {
                 $this->pending = true;
-                $detail = $this->note($detail, get_string('pendingtask', 'report_completiondoctor'));
+                $detail = $this->note(
+                    $detail,
+                    get_string($cm ? 'pendingtask' : 'pendingtaskcondition', 'report_completiondoctor')
+                );
+            } else if ($unrecorded) {
+                $detail = $this->note($detail, get_string('norolenote', 'report_completiondoctor'));
             }
 
             $items[] = (object) [
@@ -413,13 +461,237 @@ class engine {
                 'cmid' => $cmid,
                 'roleid' => $criteria->criteriatype == COMPLETION_CRITERIA_TYPE_ROLE ? (int) $criteria->role : 0,
                 'met' => $iscomplete || $pending,
+                'unrecorded' => $unrecorded,
                 'type' => $type,
                 'title' => $title,
                 'complete' => $iscomplete,
                 'row' => $this->row($title, $iscomplete, $detail),
             ];
         }
+        return array_merge($items, $this->missing_activity_items());
+    }
+
+    /**
+     * Items for activity criteria whose activity type was uninstalled or switched off.
+     *
+     * @return \stdClass[] See criteria_items().
+     */
+    protected function missing_activity_items(): array {
+        $type = $this->plain(get_string('activities', 'completion'));
+        $items = [];
+        foreach ($this->missing_activities() as $cmid => $missing) {
+            $completion = new \completion_criteria_completion([
+                'course' => $this->course->id,
+                'userid' => $this->user->id,
+                'criteriaid' => $missing->id,
+            ]);
+            $iscomplete = $completion->is_complete();
+            $items[] = (object) [
+                'id' => $missing->id,
+                'criteriatype' => COMPLETION_CRITERIA_TYPE_ACTIVITY,
+                'cmid' => $cmid,
+                'roleid' => 0,
+                'met' => $iscomplete,
+                'unrecorded' => false,
+                'type' => $type,
+                'title' => $missing->title,
+                'complete' => $iscomplete,
+                'row' => $this->row($missing->title, $iscomplete, $type),
+            ];
+        }
         return $items;
+    }
+
+    /**
+     * The activity criteria whose activity type was uninstalled or switched off.
+     *
+     * Those activities are no longer in the course, and in newer versions of Moodle
+     * completion_info::get_criteria() leaves their criteria out, but aggregate_completions()
+     * still reads them from the database, so they still keep the course incomplete.
+     *
+     * @return \stdClass[] Each with id (of the criterion) and title, by course module id.
+     */
+    protected function missing_activities(): array {
+        return $this->shared('missingactivities', function (): array {
+            global $DB;
+            $records = $DB->get_records(
+                'course_completion_criteria',
+                ['course' => $this->course->id, 'criteriatype' => COMPLETION_CRITERIA_TYPE_ACTIVITY],
+                'id',
+                'id, module, moduleinstance'
+            );
+            $missing = array_diff_key(array_column($records, null, 'moduleinstance'), $this->modinfo->get_cms());
+            $activities = [];
+            foreach ($missing as $cmid => $record) {
+                $activities[(int) $cmid] = (object) [
+                    'id' => (int) $record->id,
+                    'title' => $this->missing_activity_title((int) $cmid, (string) $record->module),
+                ];
+            }
+            return $activities;
+        });
+    }
+
+    /**
+     * An answer that is the same for every learner in the course, looked up once.
+     *
+     * @param string $name What it is about, with the id of the activity when it is about one.
+     * @param callable $lookup Gives the answer. It must not depend on the learner.
+     * @return mixed
+     */
+    protected function shared(string $name, callable $lookup) {
+        if (!isset($this->shared[$name])) {
+            $this->shared[$name] = $lookup();
+        }
+        return $this->shared[$name];
+    }
+
+    /**
+     * What to call an activity that is no longer in the course.
+     *
+     * An activity whose type is only switched off keeps its name; one whose type was
+     * uninstalled has none left, so its type is given.
+     *
+     * @param int $cmid
+     * @param string $modname The activity type, as kept with the criterion.
+     * @return string Plain text.
+     */
+    protected function missing_activity_title(int $cmid, string $modname): string {
+        global $DB;
+        $sql = "SELECT cm.instance, m.name
+                  FROM {course_modules} cm
+                  JOIN {modules} m ON m.id = cm.module
+                 WHERE cm.id = :cmid";
+        $module = $DB->get_record_sql($sql, ['cmid' => $cmid]);
+        $name = $module ? $DB->get_field($module->name, 'name', ['id' => $module->instance]) : false;
+        if ($name) {
+            return $this->plain(format_string($name, true, ['context' => $this->context]));
+        }
+        if (get_string_manager()->string_exists('pluginname', 'mod_' . $modname)) {
+            $modname = $this->plain(get_string('pluginname', 'mod_' . $modname));
+        }
+        return get_string('missingactivity', 'report_completiondoctor', $modname);
+    }
+
+    /**
+     * Whether the learner already meets a date, duration, grade or prerequisite course criterion.
+     *
+     * The conditions are those of each criterion's own cron() in completion/criteria, which the
+     * regular completion task runs to record it. Nothing is written here.
+     *
+     * @param \completion_criteria $criteria
+     * @return bool Always false for the other types.
+     */
+    protected function criterion_done(\completion_criteria $criteria): bool {
+        global $DB;
+        $params = ['userid' => $this->user->id];
+        switch ($criteria->criteriatype) {
+            case COMPLETION_CRITERIA_TYPE_DATE:
+                return $criteria->timeend !== null && $criteria->timeend < time();
+
+            case COMPLETION_CRITERIA_TYPE_DURATION:
+                $before = time() - (int) $criteria->enrolperiod;
+                return $DB->record_exists_sql(
+                    "SELECT 1
+                       FROM {user_enrolments} ue
+                       JOIN {enrol} e ON e.id = ue.enrolid
+                      WHERE ue.userid = :userid AND e.courseid = :courseid
+                            AND ((ue.timestart > 0 AND ue.timestart < :before1)
+                                 OR (ue.timestart = 0 AND ue.timecreated > 0 AND ue.timecreated < :before2))",
+                    $params + ['courseid' => $this->course->id, 'before1' => $before, 'before2' => $before]
+                );
+
+            case COMPLETION_CRITERIA_TYPE_GRADE:
+                return $criteria->gradepass !== null && $DB->record_exists_sql(
+                    "SELECT 1
+                       FROM {grade_items} gi
+                       JOIN {grade_grades} gg ON gg.itemid = gi.id
+                      WHERE gg.userid = :userid AND gi.courseid = :courseid AND gi.itemtype = 'course'
+                            AND gg.finalgrade >= :gradepass",
+                    $params + ['courseid' => $this->course->id, 'gradepass' => $criteria->gradepass]
+                );
+
+            case COMPLETION_CRITERIA_TYPE_COURSE:
+                return $DB->record_exists_select(
+                    'course_completions',
+                    'userid = :userid AND course = :courseid AND timecompleted IS NOT NULL',
+                    $params + ['courseid' => $criteria->courseinstance]
+                );
+        }
+        return false;
+    }
+
+    /**
+     * Whether the learner has a role in the course itself, not only in its category or the site.
+     *
+     * Core records most criteria only for users with a role assignment in the course context
+     * (\core_completion\api::mark_course_completions_activity_criteria() and the cron() of the
+     * date, grade and prerequisite course criteria).
+     *
+     * @return bool
+     */
+    protected function has_course_role(): bool {
+        global $DB;
+        if ($this->courserole === null) {
+            $this->courserole = $DB->record_exists(
+                'role_assignments',
+                ['contextid' => $this->context->id, 'userid' => $this->user->id]
+            );
+        }
+        return $this->courserole;
+    }
+
+    /**
+     * Add a problem when the course is hidden and the learner still has something to do in it.
+     *
+     * A hidden course does not stop Moodle from recording what is done, so it is not named
+     * when nothing is left for the learner: see is_left_to_learner().
+     */
+    protected function check_course_hidden(): void {
+        if (
+            !$this->learnerwork || !empty($this->course->visible)
+            || has_capability('moodle/course:viewhiddencourses', $this->context, $this->user->id)
+        ) {
+            return;
+        }
+        $this->add_problem(
+            'coursehidden',
+            self::ORDER_COURSE_HIDDEN,
+            get_string('problemcoursehidden', 'report_completiondoctor'),
+            [$this->course_link(new moodle_url('/course/edit.php', ['id' => $this->course->id]), 'linkcoursesettings')],
+            'askeditor',
+            'coursehidden',
+            get_string('scangroupcoursehidden', 'report_completiondoctor')
+        );
+    }
+
+    /**
+     * Whether a criterion still needs the learner to do something in the course.
+     *
+     * Not when only a teacher or a background task is awaited, or when nobody can do anything
+     * in the activity because it is gone, is being deleted or does not track completion.
+     *
+     * @param \stdClass $item From criteria_items().
+     * @return bool
+     */
+    protected function is_left_to_learner(\stdClass $item): bool {
+        if ($item->met || $item->unrecorded) {
+            return false;
+        }
+        if (in_array($item->criteriatype, [COMPLETION_CRITERIA_TYPE_SELF, COMPLETION_CRITERIA_TYPE_GRADE])) {
+            return true;
+        }
+        $cm = $item->cmid ? ($this->modinfo->cms[$item->cmid] ?? null) : null;
+        if (!$cm || $cm->deletioninprogress || !$this->completion->is_enabled($cm)) {
+            return false;
+        }
+        $orders = array_column($this->causes[$cm->id] ?? [], 'order');
+        $others = [self::ORDER_QUIZ_MANUAL_GRADING, self::ORDER_NOT_RECORDED];
+        if (in_array(self::ORDER_QUIZ_MANUAL_GRADING, $orders)) {
+            // The grade may still rise once the waiting attempt is graded.
+            $others[] = self::ORDER_GRADE;
+        }
+        return !$orders || array_diff($orders, $others);
     }
 
     /**
@@ -519,6 +791,12 @@ class engine {
      */
     protected function add_criteria_problems(int $overall, array $parts): void {
         $met = array_filter($parts, fn(\stdClass $part): bool => $part->complete);
+        if ($overall != COMPLETION_AGGREGATION_ANY || !$met) {
+            foreach (array_diff_key($parts, $met) as $part) {
+                $left = array_filter($part->options, fn(\stdClass $item): bool => $this->is_left_to_learner($item));
+                $this->learnerwork = $this->learnerwork || $left;
+            }
+        }
         if ($overall == COMPLETION_AGGREGATION_ANY) {
             if (!$met) {
                 $choices = implode(get_string('choicesep', 'report_completiondoctor'), array_column($parts, 'choice'));
@@ -593,7 +871,8 @@ class engine {
                     continue;
                 }
                 $never++;
-                $texts[$item->id] = $cause['base'];
+                // One cause can hold back several options: say it once.
+                $texts[$cause['groupkey']] = $cause['base'];
                 $actions = array_merge($actions, $cause['actions']);
                 $askid = $askid ?? $cause['askid'];
             }
@@ -606,20 +885,55 @@ class engine {
     }
 
     /**
-     * Why an activity criterion can never be completed as things stand, if it cannot.
+     * Why a criterion can never be completed as things stand, if it cannot.
      *
      * @param \stdClass $item From criteria_items().
      * @return array|null With base (the text without whom to ask), actions and askid, or null.
      */
     protected function never_cause(\stdClass $item): ?array {
-        $cm = $item->cmid ? ($this->modinfo->cms[$item->cmid] ?? null) : null;
-        if (!$cm) {
-            return null;
-        }
         $completionsettings = $this->course_link(
             new moodle_url('/course/completion.php', ['id' => $this->course->id]),
             'linkcompletionsettings'
         );
+        if ($item->unrecorded) {
+            return $this->entry(
+                get_string('problemnorole', 'report_completiondoctor'),
+                [$this->participants_link()],
+                'askeditor',
+                'norole',
+                get_string('scangroupnorole', 'report_completiondoctor')
+            );
+        }
+        if ($item->criteriatype == COMPLETION_CRITERIA_TYPE_UNENROL) {
+            // Core has the condition on its form, but nothing in it ever records it.
+            $names = (object) ['type' => $item->type, 'title' => $item->title];
+            return $this->entry(
+                $this->sentences([
+                    get_string('blockercriterion', 'report_completiondoctor', $names),
+                    get_string('hintunenrol', 'report_completiondoctor'),
+                ]),
+                [$completionsettings],
+                'askeditor',
+                'criterion:' . $item->id,
+                get_string('scangroupcriterion', 'report_completiondoctor', $names)
+            );
+        }
+        if (!$item->cmid) {
+            return null;
+        }
+        $cm = $this->modinfo->cms[$item->cmid] ?? null;
+        if (!$cm) {
+            return $this->entry(
+                $this->sentences([
+                    get_string('problemmissing', 'report_completiondoctor', $item->title),
+                    ...$this->lost_in_other_courses(),
+                ]),
+                [$completionsettings],
+                'askeditor',
+                'missing:cm:' . $item->cmid,
+                get_string('scangroupmissing', 'report_completiondoctor', $item->title)
+            );
+        }
         if ($cm->deletioninprogress) {
             return $this->entry(
                 get_string('problemdeleting', 'report_completiondoctor', $item->title),
@@ -647,6 +961,38 @@ class engine {
     }
 
     /**
+     * What saving the course completion conditions also deletes in other courses, if anything.
+     *
+     * @return string[] One sentence, or none.
+     */
+    protected function lost_in_other_courses(): array {
+        if (!$this->saving_clears_prerequisites()) {
+            return [];
+        }
+        $isprerequisite = $this->shared('isprerequisite', function (): bool {
+            global $DB;
+            return $DB->record_exists(
+                'course_completion_criteria',
+                ['criteriatype' => COMPLETION_CRITERIA_TYPE_COURSE, 'courseinstance' => $this->course->id]
+            );
+        });
+        return $isprerequisite ? [get_string('savingclearsprerequisites', 'report_completiondoctor')] : [];
+    }
+
+    /**
+     * Whether saving a course's completion conditions deletes the conditions of other courses
+     * that ask for this course.
+     *
+     * It does in Moodle 4.5. Since MDL-86332 course/completion.php keeps them, with a parameter
+     * that completion_info::clear_criteria() did not have before.
+     *
+     * @return bool
+     */
+    protected function saving_clears_prerequisites(): bool {
+        return (new \ReflectionMethod(completion_info::class, 'clear_criteria'))->getNumberOfParameters() === 0;
+    }
+
+    /**
      * Add the problem for one criterion the learner still needs.
      *
      * An activity is named with the cause the activity and access checks found, so it
@@ -655,12 +1001,26 @@ class engine {
      * @param \stdClass $item From criteria_items().
      */
     protected function add_criterion_problem(\stdClass $item): void {
-        if ($item->cmid) {
+        if ($item->cmid && !$item->unrecorded) {
             $this->add_activity_problem($item);
             return;
         }
 
         $key = 'criterion' . $item->id;
+        $never = $this->never_cause($item);
+        if ($never !== null) {
+            $this->add_problem(
+                // The missing role is one problem, however many criteria it holds back.
+                $item->unrecorded ? 'norole' : $key,
+                self::ORDER_NEVER,
+                $never['base'],
+                $never['actions'],
+                $never['askid'],
+                $never['groupkey'],
+                $never['grouplabel']
+            );
+            return;
+        }
         switch ($item->criteriatype) {
             case COMPLETION_CRITERIA_TYPE_ROLE:
                 $actions = [];
@@ -683,7 +1043,7 @@ class engine {
                 return;
 
             case COMPLETION_CRITERIA_TYPE_SELF:
-                // Learners mark a course complete only with the Self completion block.
+                // The Self completion block is the only place on the course page to mark a course complete.
                 switch ($this->self_completion_block()) {
                     case 'shown':
                         $this->add_problem(
@@ -725,7 +1085,6 @@ class engine {
             COMPLETION_CRITERIA_TYPE_DATE => 'hintdate',
             COMPLETION_CRITERIA_TYPE_DURATION => 'hintduration',
             COMPLETION_CRITERIA_TYPE_GRADE => 'hintgrade',
-            COMPLETION_CRITERIA_TYPE_UNENROL => 'hintunenrol',
             COMPLETION_CRITERIA_TYPE_COURSE => 'hintcourse',
         ];
         $names = (object) ['type' => $item->type, 'title' => $item->title];
@@ -820,7 +1179,8 @@ class engine {
      * @return array
      */
     protected function check_activities(): array {
-        global $DB;
+        global $CFG;
+        require_once($CFG->dirroot . '/mod/quiz/locallib.php');
         $rows = [];
 
         foreach ($this->modinfo->get_cms() as $cm) {
@@ -840,29 +1200,34 @@ class engine {
             }
 
             if ($cm->modname === 'quiz') {
-                $attempts = $DB->count_records(
-                    'quiz_attempts',
-                    ['quiz' => $cm->instance, 'userid' => $this->user->id, 'state' => 'finished']
-                );
-                $notes[] = get_string('quizattempts', 'report_completiondoctor', $attempts);
+                // The same attempts that the rule for a minimum number of attempts counts.
+                $attempts = count(quiz_get_user_attempts($cm->instance, $this->user->id, 'finished', true));
+                $notes[] = match ($attempts) {
+                    0 => get_string('quizattemptsnone', 'report_completiondoctor'),
+                    1 => get_string('quizattemptsone', 'report_completiondoctor'),
+                    default => get_string('quizattempts', 'report_completiondoctor', $attempts),
+                };
             } else if ($cm->modname === 'assign') {
-                $submission = $DB->get_record(
-                    'assign_submission',
-                    ['assignment' => $cm->instance, 'userid' => $this->user->id, 'latest' => 1]
-                );
+                [$submissionstatus, $waitsforteam] = $this->assign_submission($cm);
                 $notes[] = get_string(
                     'assignsubmission',
                     'report_completiondoctor',
-                    $this->submission_status($submission ? (string) $submission->status : '')
+                    $this->submission_status($submissionstatus)
                 );
             }
 
             if ($cm->completion == COMPLETION_TRACKING_AUTOMATIC && !$this->counts_as_complete($cm, $state)) {
-                if ($cm->modname === 'quiz') {
+                $before = count($this->causes[$cm->id] ?? []);
+                if ($requirements && empty($this->todo[$cm->id])) {
+                    $this->check_not_recorded($cm);
+                } else if ($cm->modname === 'quiz') {
                     $this->check_quiz($cm);
                 } else if ($cm->modname === 'scorm') {
                     $this->check_scorm($cm);
+                } else if ($cm->modname === 'assign' && $waitsforteam) {
+                    $this->check_team_submission($cm);
                 }
+                $this->rowcauses[$cm->id] = array_column(array_slice($this->causes[$cm->id] ?? [], $before), 'base');
             }
 
             [$statelabel, $stateok] = $this->state_label($cm, $state);
@@ -908,7 +1273,7 @@ class engine {
         $list = [];
         $details = \core_completion\cm_completion_details::get_instance($cm, (int) $this->user->id);
         foreach ($details->get_details() as $rule => $detail) {
-            $status = (int) $detail->status;
+            $status = $this->rule_status($cm, $rule, (int) $detail->status);
             $description = $this->plain($detail->description);
             if (in_array($status, [COMPLETION_COMPLETE, COMPLETION_COMPLETE_PASS])) {
                 $key = 'requirementdone';
@@ -923,6 +1288,123 @@ class engine {
             $list[] = get_string($key, 'report_completiondoctor', $description);
         }
         return $list;
+    }
+
+    /**
+     * Whether the learner has met one of an activity's conditions.
+     *
+     * When somebody set the activity to not complete by hand, core gives that state for every
+     * condition but the passing grade. What the learner has really done is in the completion
+     * data beside it.
+     *
+     * @param \cm_info $cm
+     * @param string $rule The condition, as cm_completion_details::get_details() names it.
+     * @param int $status The status core gives for it.
+     * @return int A COMPLETION_* state.
+     */
+    protected function rule_status(\cm_info $cm, string $rule, int $status): int {
+        $data = $this->completion_data($cm);
+        if (empty($data->overrideby) || $this->counts_as_complete($cm, (int) $data->completionstate)) {
+            return $status;
+        }
+        return (int) match ($rule) {
+            'completionview' => $data->viewed == COMPLETION_VIEWED ? COMPLETION_COMPLETE : COMPLETION_INCOMPLETE,
+            'completionusegrade' => $data->completiongrade ?? COMPLETION_INCOMPLETE,
+            default => $data->customcompletion[$rule] ?? $status,
+        };
+    }
+
+    /**
+     * The cause when the learner has done all an activity asks for, but it is not complete.
+     *
+     * Moodle works out a state only when something happens in the activity, so one done while
+     * tracking was off, for example, stays incomplete. Somebody may also have set it by hand.
+     *
+     * @param \cm_info $cm
+     */
+    protected function check_not_recorded(\cm_info $cm): void {
+        $name = $this->cm_name($cm);
+        $overridden = !empty($this->completion_data($cm)->overrideby);
+        $canoverride = has_capability('report/progress:view', $this->context)
+            && has_capability('moodle/course:overridecompletion', $this->context);
+        $report = $canoverride
+            ? $this->link(new moodle_url('/report/progress/index.php', ['course' => $this->course->id]), 'linkactivityreport')
+            : null;
+        $texts = [get_string($overridden ? 'problemoverridden' : 'problemnotrecorded', 'report_completiondoctor', $name)];
+        if (!$overridden) {
+            // The second way, with what completion_info::delete_all_state() deletes.
+            $texts[] = get_string('notrecordedeveryone', 'report_completiondoctor');
+            if (in_array((int) $cm->id, $this->criteriacmids)) {
+                $texts[] = get_string('notrecordedcondition', 'report_completiondoctor');
+            }
+        }
+        $this->add_cause(
+            $cm,
+            self::ORDER_NOT_RECORDED,
+            $this->sentences($texts),
+            $overridden ? [$report] : [$report, $this->settings_link($cm)],
+            'askeditor',
+            ($overridden ? 'overridden' : 'notrecorded') . ':cm:' . $cm->id,
+            get_string($overridden ? 'scangroupoverridden' : 'scangroupnotrecorded', 'report_completiondoctor', $name)
+        );
+    }
+
+    /**
+     * The submission that counts for the learner in an assignment.
+     *
+     * In a team assignment that is the group's submission, as in the assignment's own
+     * completion rule (\mod_assign\completion\custom_completion).
+     *
+     * @param \cm_info $cm
+     * @return array [status or an empty string for no submission, whether the learner has
+     *     submitted and the assignment waits for the rest of the group]
+     */
+    protected function assign_submission(\cm_info $cm): array {
+        global $CFG, $DB;
+        $sql = "SELECT a.teamsubmission, s.status
+                  FROM {assign} a
+             LEFT JOIN {assign_submission} s ON s.assignment = a.id AND s.userid = :userid AND s.latest = 1
+                 WHERE a.id = :assignid";
+        $params = ['userid' => $this->user->id, 'assignid' => $cm->instance];
+        $record = $DB->get_record_sql($sql, $params, IGNORE_MULTIPLE);
+        $own = $record ? (string) $record->status : '';
+        if (!$record || !$record->teamsubmission) {
+            return [$own, false];
+        }
+        require_once($CFG->dirroot . '/mod/assign/locallib.php');
+        $assign = new \assign($cm->context, $cm, $this->course);
+        $group = $assign->get_group_submission((int) $this->user->id, 0, false);
+        $status = $group ? (string) $group->status : '';
+        $waits = !empty($assign->get_instance()->requireallteammemberssubmit)
+            && $own === ASSIGN_SUBMISSION_STATUS_SUBMITTED && $status !== ASSIGN_SUBMISSION_STATUS_SUBMITTED;
+        return [$status, $waits];
+    }
+
+    /**
+     * The cause when the learner has submitted, and the rest of the group has not.
+     *
+     * @param \cm_info $cm
+     */
+    protected function check_team_submission(\cm_info $cm): void {
+        if (!isset($this->todo[$cm->id]['completionsubmit'])) {
+            return;
+        }
+        $name = $this->cm_name($cm);
+        $texts = [get_string('problemassignteam', 'report_completiondoctor', $name)];
+        $others = array_diff_key($this->todo[$cm->id], ['completionsubmit' => 1]);
+        // A grade that is too low has its own cause, which already lists what else is to do.
+        if ($others && empty($this->causes[$cm->id])) {
+            $texts[] = get_string('stilltodo', 'report_completiondoctor', $this->names($others));
+        }
+        $this->add_cause(
+            $cm,
+            self::ORDER_NOT_DONE,
+            $this->sentences($texts),
+            [$this->link($cm->url, 'linkactivity', $name)],
+            null,
+            'assignteam:cm:' . $cm->id,
+            get_string('scangroupassignteam', 'report_completiondoctor', $name)
+        );
     }
 
     /**
@@ -1054,7 +1536,12 @@ class engine {
                 $submitted = $attempt;
             }
         }
-        if ($submitted) {
+        // Grading only helps while a rule about the grade is still to do.
+        $gradetodo = array_intersect_key(
+            $this->todo[$cm->id] ?? [],
+            ['completionusegrade' => 1, 'completionpassgrade' => 1, 'completionpassorattemptsexhausted' => 1]
+        );
+        if ($submitted && $gradetodo) {
             $this->add_cause(
                 $cm,
                 self::ORDER_QUIZ_MANUAL_GRADING,
@@ -1068,7 +1555,7 @@ class engine {
                 get_string('scangroupquizsubmitted', 'report_completiondoctor', $cmname)
             );
         }
-        if ($ungradedids) {
+        if ($ungradedids && $gradetodo) {
             $manualcount = $this->manual_grading_count($ungradedids);
             $gradeurl = has_capability('mod/quiz:grade', $cm->context)
                 ? new moodle_url('/mod/quiz/report.php', ['id' => $cm->id, 'mode' => 'grading'])
@@ -1341,7 +1828,18 @@ class engine {
         // S7: Opened (attempt exists) but nothing reported back.
         $hasattempt = $attemptsmade > 0
             || $DB->record_exists('scorm_attempt', ['scormid' => $scorm->id, 'userid' => $this->user->id]);
-        if ($hasattempt && !$statustracks && !$scoretracks) {
+        if ($hasattempt && !$statustracks && !$scoretracks && $this->scorm_saved_anything((int) $scorm->id)) {
+            // It works, but many packages report a status only at the end.
+            $this->add_cause(
+                $cm,
+                self::ORDER_SCORM_NO_TRACKS,
+                get_string('problemscormunfinished', 'report_completiondoctor', $cmname),
+                [$reportlink, $this->link($cm->url, 'linkactivity', $cmname)],
+                null,
+                'scormunfinished:cm:' . $cm->id,
+                get_string('scangroupscormunfinished', 'report_completiondoctor', $cmname)
+            );
+        } else if ($hasattempt && !$statustracks && !$scoretracks) {
             $this->add_cause(
                 $cm,
                 self::ORDER_SCORM_NO_TRACKS,
@@ -1360,9 +1858,12 @@ class engine {
             $isanystatus = ($requiredid == array_sum($statuses));
             $met = false;
             $sawcompleted = false;
+            $failed = null;
             foreach ($statustracks as $track) {
                 if ($track->value === 'completed') {
                     $sawcompleted = true;
+                } else if ($track->value === 'failed') {
+                    $failed = $failed ?? $track;
                 }
                 if (
                     array_key_exists($track->value, $statuses)
@@ -1372,10 +1873,27 @@ class engine {
                     break;
                 }
             }
-            if (!$met) {
+            $needspassed = !$isanystatus && $requiredid === ($statuses['passed'] ?? 0);
+            if (!$met && $needspassed && $failed) {
+                // A SCORM 2004 package reports "completed" beside "failed": the learner did not pass.
+                $this->add_cause(
+                    $cm,
+                    self::ORDER_SCORM_STATUS,
+                    get_string('problemscormstatusfailed', 'report_completiondoctor', (object) [
+                        'activity' => $cmname,
+                        'required' => $this->scorm_required_statuses($requiredid),
+                        'date' => userdate((int) $failed->timemodified),
+                    ]),
+                    [$reportlink, $this->link($cm->url, 'linkactivity', $cmname)],
+                    null,
+                    'scormfailed:cm:' . $cm->id,
+                    get_string('scangroupscormfailed', 'report_completiondoctor', $cmname)
+                );
+            } else if (!$met) {
                 $latest = reset($statustracks);
-                $passedid = $statuses['passed'] ?? 0;
-                $warncompleted = !$isanystatus && $requiredid === $passedid && $sawcompleted;
+                // A package that has said "passed" or "failed" to anybody can say it to this learner too.
+                $warncompleted = $needspassed && $sawcompleted
+                    && !$this->scorm_tells_passed((int) $scorm->id);
                 $this->add_cause(
                     $cm,
                     self::ORDER_SCORM_STATUS,
@@ -1408,6 +1926,20 @@ class engine {
                     $cm,
                     self::ORDER_SCORM_NO_SCORE,
                     get_string('problemscormnoscoreyet', 'report_completiondoctor', (object) [
+                        'activity' => $cmname,
+                        'required' => $requiredformatted,
+                    ]),
+                    [$reportlink, $this->link($cm->url, 'linkactivity', $cmname)],
+                    null,
+                    'scormnoscoreyet:cm:' . $cm->id,
+                    get_string('scangroupscormnoscoreyet', 'report_completiondoctor', $cmname)
+                );
+            } else if (!$scoretracks && $statustracks && !$this->scorm_finished_by_anyone($scorm)) {
+                // Nobody has finished every part yet, and many packages send the score only at the end.
+                $this->add_cause(
+                    $cm,
+                    self::ORDER_SCORM_NO_SCORE,
+                    get_string('problemscormnoscoreunfinished', 'report_completiondoctor', (object) [
                         'activity' => $cmname,
                         'required' => $requiredformatted,
                     ]),
@@ -1498,15 +2030,108 @@ class engine {
      * @return bool
      */
     protected function scorm_sends_scores(int $scormid): bool {
+        return $this->shared('scormscores' . $scormid, function () use ($scormid): bool {
+            global $DB;
+            $sql = "SELECT 1
+                      FROM {scorm_attempt} a
+                      JOIN {scorm_scoes_value} v ON v.attemptid = a.id
+                      JOIN {scorm_element} e ON e.id = v.elementid
+                     WHERE a.scormid = :scormid
+                       AND e.element IN ('cmi.core.score.raw', 'cmi.score.raw')
+                       AND v.value <> ''";
+            return $DB->record_exists_sql($sql, ['scormid' => $scormid]);
+        });
+    }
+
+    /**
+     * Whether a SCORM package has told Moodle that any learner passed or failed.
+     *
+     * @param int $scormid
+     * @return bool
+     */
+    protected function scorm_tells_passed(int $scormid): bool {
+        return $this->shared('scormpassed' . $scormid, function () use ($scormid): bool {
+            global $DB;
+            $value = $DB->sql_compare_text('v.value');
+            $sql = "SELECT 1
+                      FROM {scorm_attempt} a
+                      JOIN {scorm_scoes_value} v ON v.attemptid = a.id
+                      JOIN {scorm_element} e ON e.id = v.elementid
+                     WHERE a.scormid = :scormid
+                       AND e.element IN ('cmi.core.lesson_status', 'cmi.completion_status', 'cmi.success_status')
+                       AND {$value} IN ('passed', 'failed')";
+            return $DB->record_exists_sql($sql, ['scormid' => $scormid]);
+        });
+    }
+
+    /**
+     * Whether any learner has finished every part of a SCORM package in one attempt.
+     *
+     * Finished is what it is in scorm_attempt_finished(). One finished part says nothing about
+     * the package: the part that sends the score may be the last one.
+     *
+     * @param \stdClass $scorm SCORM record with id and version.
+     * @return bool
+     */
+    protected function scorm_finished_by_anyone(\stdClass $scorm): bool {
+        return $this->shared('scormfinished' . $scorm->id, function () use ($scorm): bool {
+            global $DB;
+            if (!$DB->record_exists('scorm_scoes', ['scorm' => $scorm->id, 'scormtype' => 'sco'])) {
+                return false;
+            }
+            $value = $DB->sql_compare_text('v.value');
+            $sql = "SELECT 1
+                      FROM {scorm_attempt} a
+                     WHERE a.scormid = :scormid
+                       AND NOT EXISTS (
+                           SELECT 1
+                             FROM {scorm_scoes} sc
+                            WHERE sc.scorm = a.scormid AND sc.scormtype = 'sco'
+                              AND NOT EXISTS (
+                                  SELECT 1
+                                    FROM {scorm_scoes_value} v
+                                    JOIN {scorm_element} e ON e.id = v.elementid
+                                   WHERE v.attemptid = a.id AND v.scoid = sc.id AND e.element = :element
+                                     AND {$value} IN ('completed', 'passed', 'failed')
+                              )
+                       )";
+            return $DB->record_exists_sql($sql, [
+                'scormid' => $scorm->id,
+                'element' => $this->scorm_status_element($scorm),
+            ]);
+        });
+    }
+
+    /**
+     * Whether a SCORM package has saved anything at all for the learner, such as their place in it.
+     *
+     * Only what the package itself sends counts. Moodle keeps elements of its own, such as the
+     * time the learner opened the package, and its player adds the total time whenever a package
+     * closes, whatever the package did.
+     *
+     * @param int $scormid
+     * @return bool
+     */
+    protected function scorm_saved_anything(int $scormid): bool {
         global $DB;
+        $like = $DB->sql_like('e.element', ':element');
         $sql = "SELECT 1
                   FROM {scorm_attempt} a
                   JOIN {scorm_scoes_value} v ON v.attemptid = a.id
                   JOIN {scorm_element} e ON e.id = v.elementid
-                 WHERE a.scormid = :scormid
-                   AND e.element IN ('cmi.core.score.raw', 'cmi.score.raw')
-                   AND v.value <> ''";
-        return $DB->record_exists_sql($sql, ['scormid' => $scormid]);
+                 WHERE a.scormid = :scormid AND a.userid = :userid AND {$like}
+                   AND e.element NOT IN ('cmi.total_time', 'cmi.core.total_time')";
+        return $DB->record_exists_sql($sql, ['scormid' => $scormid, 'userid' => $this->user->id, 'element' => 'cmi.%']);
+    }
+
+    /**
+     * The element in which a SCORM package says whether a part of it is finished.
+     *
+     * @param \stdClass $scorm SCORM record with version.
+     * @return string
+     */
+    protected function scorm_status_element(\stdClass $scorm): string {
+        return scorm_version_check($scorm->version, SCORM_13) ? 'cmi.completion_status' : 'cmi.core.lesson_status';
     }
 
     /**
@@ -1519,7 +2144,6 @@ class engine {
      */
     protected function scorm_attempt_finished(\stdClass $scorm, int $attempt): bool {
         global $DB;
-        $element = scorm_version_check($scorm->version, SCORM_13) ? 'cmi.completion_status' : 'cmi.core.lesson_status';
         $sql = "SELECT sc.id, sub.value
                   FROM {scorm_scoes} sc
              LEFT JOIN (SELECT v.scoid, v.value
@@ -1530,7 +2154,7 @@ class engine {
                        ON sub.scoid = sc.id
                  WHERE sc.scormtype = 'sco' AND sc.scorm = :scormid2";
         $values = $DB->get_records_sql_menu($sql, [
-            'element' => $element,
+            'element' => $this->scorm_status_element($scorm),
             'userid' => $this->user->id,
             'attempt' => $attempt,
             'scormid' => $scorm->id,
@@ -2355,7 +2979,9 @@ class engine {
     }
 
     /**
-     * Whether an activity can be passed: its completion uses a grade with a passing grade set.
+     * Whether an activity can be passed: its completion uses a grade with a passing grade set, or
+     * asks for the passing grade when none is set, which Moodle counts as passed with any grade
+     * (completion_info::get_core_completion_state()).
      *
      * @param \cm_info $cm
      * @return bool
@@ -2371,7 +2997,7 @@ class engine {
             'iteminstance' => $cm->instance,
             'itemnumber' => (int) $cm->completiongradeitemnumber,
         ]);
-        return $item && $item->gradepass > 0;
+        return $item && ($item->gradepass > 0 || !empty($cm->completionpassgrade));
     }
 
     /**
@@ -2536,6 +3162,7 @@ class engine {
 
         $blockers = [];
         $tasknote = '';
+        $nextstep = null;
         $this->mainblocker = null;
         if ($iscomplete) {
             $message = get_string('verdictcomplete', 'report_completiondoctor');
@@ -2560,9 +3187,24 @@ class engine {
             )
         ) {
             $message = get_string('verdictnotrechecked', 'report_completiondoctor');
+            $label = get_string('scangroupnotrechecked', 'report_completiondoctor');
+            $settings = $this->course_link(
+                new moodle_url('/course/completion.php', ['id' => $this->course->id]),
+                'linkcompletionsettings'
+            );
+            $nextstep = $this->entry(
+                $this->sentences([
+                    get_string('verdictnotrecheckedfix', 'report_completiondoctor'),
+                    ...$this->lost_in_other_courses(),
+                ]),
+                [$settings],
+                'askeditor',
+                'verdict:notrechecked',
+                $label
+            );
             $this->mainblocker = [
                 'key' => 'verdict:notrechecked',
-                'label' => get_string('scangroupnotrechecked', 'report_completiondoctor'),
+                'label' => $label,
                 'order' => self::ORDER_LOCKED + 10,
                 'text' => $message,
             ];
@@ -2594,6 +3236,7 @@ class engine {
                 'actions' => $problem['actions'],
             ], $blockers),
             'hasblockers' => !empty($blockers),
+            'nextstep' => $nextstep ? ['text' => $nextstep['text'], 'actions' => $nextstep['actions']] : null,
             'tasknote' => $tasknote,
         ];
     }
@@ -2739,6 +3382,21 @@ class engine {
      */
     protected function course_link(moodle_url $url, string $labelid): ?array {
         return has_capability('moodle/course:update', $this->context) ? $this->link($url, $labelid) : null;
+    }
+
+    /**
+     * A link to the course's participants, where roles are given, for viewers who may give them.
+     *
+     * @return array|null
+     */
+    protected function participants_link(): ?array {
+        if (
+            !has_capability('moodle/role:assign', $this->context)
+            || !has_capability('moodle/course:viewparticipants', $this->context)
+        ) {
+            return null;
+        }
+        return $this->link(new moodle_url('/user/index.php', ['id' => $this->course->id]), 'linkparticipants');
     }
 
     /**
@@ -2943,17 +3601,27 @@ class engine {
     /**
      * The learner's completion state for an activity.
      *
-     * Read once per activity: for a user other than the viewer, core reads it from the
-     * database on every call.
-     *
      * @param \cm_info $cm
      * @return int A COMPLETION_* state.
      */
     protected function state(\cm_info $cm): int {
-        if (!isset($this->states[$cm->id])) {
-            $this->states[$cm->id] = (int) $this->completion->get_data($cm, false, $this->user->id)->completionstate;
+        return (int) $this->completion_data($cm)->completionstate;
+    }
+
+    /**
+     * The learner's completion data for an activity: the recorded state and each condition.
+     *
+     * Read once per activity: for a user other than the viewer, core reads it from the
+     * database on every call.
+     *
+     * @param \cm_info $cm
+     * @return \stdClass See completion_info::get_data().
+     */
+    protected function completion_data(\cm_info $cm): \stdClass {
+        if (!isset($this->completiondata[$cm->id])) {
+            $this->completiondata[$cm->id] = $this->completion->get_data($cm, false, $this->user->id);
         }
-        return $this->states[$cm->id];
+        return $this->completiondata[$cm->id];
     }
 
     /**

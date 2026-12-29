@@ -51,6 +51,9 @@ class scan {
     /** @var context_course Course context. */
     protected $context;
 
+    /** @var \ArrayObject What the diagnoses have in common, so that it is looked up once (see engine). */
+    protected $shared;
+
     /**
      * Set up a scan for one course.
      *
@@ -59,6 +62,7 @@ class scan {
     public function __construct(\stdClass $course) {
         $this->course = $course;
         $this->context = context_course::instance($course->id);
+        $this->shared = new \ArrayObject();
     }
 
     /**
@@ -69,6 +73,7 @@ class scan {
      * @return array Data for templates/scan.mustache.
      */
     public function run(int $page = 0, int $perpage = self::PAGE_SIZE): array {
+        global $DB;
         if (!completion_info::is_enabled_for_site()) {
             return $this->setting_empty_state(
                 'completionoff',
@@ -93,8 +98,10 @@ class scan {
             );
         }
 
-        if (!(new completion_info($this->course))->has_criteria()) {
-            return $this->setting_empty_state(
+        // Not completion_info::has_criteria(): newer versions of Moodle leave out the conditions on
+        // activities whose type was removed, and those keep the course incomplete.
+        if (!$DB->record_exists('course_completion_criteria', ['course' => $this->course->id])) {
+            $result = $this->setting_empty_state(
                 'nocriteria',
                 'scanemptynocriteria',
                 has_capability('moodle/course:update', $this->context)
@@ -103,6 +110,20 @@ class scan {
                 'linkcompletionsettings',
                 'askeditor'
             );
+            // Activities can be checked all the same, when there is a learner to choose.
+            $note = null;
+            if (learners::count_for_course($this->course) > 0) {
+                $note = 'scannocriterialearner';
+            } else if (!learners::can_diagnose_anyone($this->course)) {
+                $note = 'nogroupsnotice';
+            }
+            if ($note !== null) {
+                $result['emptymessage'] = get_string('sentences', 'report_completiondoctor', (object) [
+                    'first' => $result['emptymessage'],
+                    'second' => get_string($note, 'report_completiondoctor'),
+                ]);
+            }
+            return $result;
         }
 
         $result = learners::incomplete_page($this->course, $page, $perpage);
@@ -217,7 +238,7 @@ class scan {
      * @return array|null Main blocker (key, label, order, text), or null when complete.
      */
     protected function diagnose_learner(\stdClass $user): ?array {
-        $engine = new engine($this->course, $user);
+        $engine = new engine($this->course, $user, $this->shared);
         $engine->diagnose();
         return $engine->main_blocker();
     }
@@ -235,8 +256,9 @@ class scan {
     protected function summary_text(int $from, int $to, int $total, int $shown, bool $ispaged): string {
         $limited = learners::limited_to_own_groups($this->course);
         if ($ispaged) {
+            $stringid = $shown === 1 ? 'scansummarypagedone' : 'scansummarypaged';
             return get_string(
-                $limited ? 'scansummarypagedgroups' : 'scansummarypaged',
+                $limited ? $stringid . 'groups' : $stringid,
                 'report_completiondoctor',
                 (object) ['from' => $from, 'to' => $to, 'total' => $total, 'shown' => $shown]
             );

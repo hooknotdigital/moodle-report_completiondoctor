@@ -39,6 +39,12 @@
     outline-offset: 2px;
 }
 
+/* A cause can take a few sentences. In the last column of the activity table on a phone they
+   would stand in a narrow strip more than a screen high; the table scrolls sideways instead. */
+.report-completiondoctor .table-responsive td:last-child .small {
+    min-width: 15rem;
+}
+
 /* Links inside sentences are told apart by more than their colour, in every theme. */
 .report-completiondoctor p a,
 .report-completiondoctor li a {

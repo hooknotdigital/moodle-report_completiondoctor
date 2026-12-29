@@ -21,7 +21,8 @@
 
     Context variables required for this template:
     * heading - Report heading string
-    * verdict - {iscomplete, message, blockers: [{text, actions: [{url, label, arialabel}]}], hasblockers, tasknote}
+    * verdict - {iscomplete, message, blockers: [{text, actions: [{url, label, arialabel}]}], hasblockers, tasknote,
+      nextstep: {text, actions: [{url, label}]} or null}
     * others - How many other learners in the course have not completed it, as a sentence
     * otherslink - Optional {url, label} for the course completion report
     * chain - {rows: [{label, ok, detail, skipped}]}
@@ -37,7 +38,7 @@
             "blockers": [{"text": "Quiz 1: grade 60.00 out of 100.00, below the passing grade of 80.00.",
                 "actions": [{"url": "https://example.com/mod/quiz/view.php?id=2", "label": "Open the activity",
                     "arialabel": "Open the activity: Quiz 1"}]}],
-            "hasblockers": true, "tasknote": ""},
+            "hasblockers": true, "nextstep": null, "tasknote": ""},
         "others": "3 other learners in this course have not completed it.",
         "otherslink": {"url": "https://example.com/report/completion/index.php?course=2", "label": "Open the course completion report"},
         "chain": {"rows": [{"label": "Site-level completion tracking", "ok": true, "detail": "Enabled", "skipped": false}]},
@@ -67,6 +68,7 @@
             {{/verdict.blockers}}
         </ol>
         {{/verdict.hasblockers}}
+        {{#verdict.nextstep}}<p class="mb-0 mt-2">{{text}}{{#actions}} <a class="alert-link report-completiondoctor-action" href="{{url}}">{{label}}</a>{{/actions}}</p>{{/verdict.nextstep}}
         {{#verdict.tasknote}}<p class="mb-0 mt-2">{{verdict.tasknote}}</p>{{/verdict.tasknote}}
     </div>
 
